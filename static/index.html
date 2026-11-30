@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>主力模拟终端</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="top">
+      <div class="brand">
+        <span class="mark">主</span>
+        <div>
+          <strong>主力模拟终端</strong>
+          <em>虚构散户市场 · 不连接真实交易所</em>
+        </div>
+      </div>
+      <div class="clock-box">
+        <span id="phase" class="phase">连续竞价</span>
+        <time id="clock">--</time>
+        <span id="breadth" class="muted"></span>
+      </div>
+      <div class="speeds" id="speeds">
+        <button type="button" data-speed="0">暂停</button>
+        <button type="button" data-speed="1">1x</button>
+        <button type="button" data-speed="4" class="on">4x</button>
+        <button type="button" data-speed="16">16x</button>
+        <button type="button" data-speed="60">60x</button>
+      </div>
+      <div class="funds">
+        <div><span>总权益</span><b id="h-equity" class="num">--</b></div>
+        <div><span>今日盈亏</span><b id="h-today" class="num">--</b></div>
+        <div><span>可用资金</span><b id="h-cash" class="num">--</b></div>
+      </div>
+    </header>
+
+    <main class="stage">
+      <section class="chart-card">
+        <div class="quote">
+          <div class="quote-title">
+            <h1 id="q-name">--</h1>
+            <span id="q-meta" class="muted"></span>
+            <span id="q-flag" class="flag" hidden>破板</span>
+          </div>
+          <div class="quote-price">
+            <b id="q-price" class="num">--</b>
+            <span id="q-pct" class="num">--</span>
+          </div>
+          <dl class="ohlc" id="ohlc"></dl>
+          <div class="tf" id="tf">
+            <button type="button" data-tf="1m" class="on">1分</button>
+            <button type="button" data-tf="5m">5分</button>
+            <button type="button" data-tf="15m">15分</button>
+            <button type="button" data-tf="1d">日K</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="lg ma5">MA5</span>
+          <span class="lg ma10">MA10</span>
+          <span class="lg ma20">MA20</span>
+          <span class="lg mk-buy">主力买</span>
+          <span class="lg mk-sell">主力卖</span>
+          <button type="button" id="follow" hidden>回到最新</button>
+        </div>
+        <div class="chart-body">
+          <div class="canvas-wrap">
+            <canvas id="chart"></canvas>
+            <div class="watermark">模拟行情</div>
+          </div>
+          <aside class="depth-card">
+            <div class="ticket-head">
+              <h2>千档盘口</h2>
+              <p id="book-sub">最多 1000 档</p>
+            </div>
+            <div class="depth" id="depth">
+              <div class="depth-side asks" id="depth-asks"></div>
+              <div class="depth-mid">
+                <span id="depth-spread">价差 --</span>
+                <span id="depth-sum" class="muted">买 -- / 卖 --</span>
+              </div>
+              <div class="depth-side bids" id="depth-bids"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="books">
+        <div class="book">
+          <div class="book-head">
+            <h2>持仓</h2>
+            <canvas id="curve" width="220" height="42"></canvas>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>股票</th><th>持仓</th><th>成本</th><th>现价</th><th>盈亏</th>
+                </tr>
+              </thead>
+              <tbody id="positions"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="book">
+          <div class="book-head"><h2>我方挂单</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>方向</th><th>价格</th><th>剩余</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="orders"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="book">
+          <div class="book-head"><h2>成交</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th><th>股票</th><th>方向</th><th>价格</th><th>金额</th><th>冲击</th>
+                </tr>
+              </thead>
+              <tbody id="trades"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="dock">
+      <section class="ticket">
+        <div class="ticket-head">
+          <h2>主力下单</h2>
+          <p>1 手 = 100 股 · 佣金万 2.5 · 卖出另计印花税万 5</p>
+        </div>
+        <div class="pocket">
+          <div><span>总权益</span><b id="m-equity" class="num">--</b></div>
+          <div><span>今日盈亏</span><b id="m-today" class="num">--</b></div>
+          <div><span>可用资金</span><b id="m-cash" class="num">--</b></div>
+        </div>
+        <div class="modes" id="order-types">
+          <button type="button" data-otype="market" class="on">市价</button>
+          <button type="button" data-otype="limit">限价挂单</button>
+        </div>
+        <div class="modes" id="modes">
+          <button type="button" data-mode="amount" class="on">按金额</button>
+          <button type="button" data-mode="lots">按手数</button>
+        </div>
+        <label id="qty-label" for="qty">金额（元）</label>
+        <input id="qty" inputmode="decimal" autocomplete="off" value="100000000" />
+        <div class="chips" id="chips"></div>
+        <div id="limit-box" class="limit-box" hidden>
+          <label for="limit-price">限价（元）</label>
+          <input id="limit-price" inputmode="decimal" autocomplete="off" />
+          <div class="chips" id="price-chips">
+            <button type="button" data-px="bid">买一</button>
+            <button type="button" data-px="ask">卖一</button>
+            <button type="button" data-px="last">最新</button>
+            <button type="button" data-px="mid">中间</button>
+          </div>
+        </div>
+        <p id="estimate" class="estimate">输入金额后显示预估冲击</p>
+        <div class="trade-actions">
+          <button type="button" id="buy" class="buy">买入</button>
+          <button type="button" id="sell" class="sell">卖出</button>
+        </div>
+        <p class="ability">
+          <span id="can-buy">可买 --</span>
+          <span id="can-sell">可卖 --</span>
+        </p>
+      </section>
+
+      <section class="retail">
+        <div class="ticket-head">
+          <h2>散户心理</h2>
+          <p id="retail-sub">恐惧 / 贪婪 / FOMO / 恐慌 / 处置效应</p>
+        </div>
+        <div class="psych-label"><span id="r-psych">观望</span></div>
+        <div class="sentiment">
+          <span>偏空</span>
+          <div class="gauge"><i id="gauge"></i></div>
+          <span>偏多</span>
+        </div>
+        <div class="psych-bars" id="psych-bars">
+          <div><span>恐惧</span><i data-k="fear"></i></div>
+          <div><span>贪婪</span><i data-k="greed"></i></div>
+          <div><span>FOMO</span><i data-k="fomo"></i></div>
+          <div><span>恐慌</span><i data-k="panic"></i></div>
+        </div>
+        <div class="retail-grid">
+          <div><span>活跃账户</span><b id="r-active" class="num">--</b></div>
+          <div><span>净流入</span><b id="r-net" class="num">--</b></div>
+          <div><span>买入笔数</span><b id="r-buy-n" class="num">--</b></div>
+          <div><span>卖出笔数</span><b id="r-sell-n" class="num">--</b></div>
+          <div><span>跟风强度</span><b id="r-follow" class="num">--</b></div>
+          <div><span>持仓占比</span><b id="r-own" class="num">--</b></div>
+        </div>
+      </section>
+
+      <section class="tape-card">
+        <div class="ticket-head"><h2>成交流</h2></div>
+        <ul id="tape"></ul>
+      </section>
+      <button type="button" id="reset" class="reset">重置账户</button>
+    </aside>
+  </div>
+  <div id="toasts"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
