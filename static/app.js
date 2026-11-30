@@ -138,11 +138,6 @@ function toast(message, kind) {
   setTimeout(() => item.remove(), 3600);
 }
 
-function priceImpact(notional, turnover) {
-  const frac = notional / Math.max(turnover, 1);
-  return Math.min(0.4, 0.1 * Math.log1p(frac * 5));
-}
-
 function renderChips() {
   const chips = state.mode === "lots" ? LOT_CHIPS : AMOUNT_CHIPS;
   const extra = state.mode === "lots" ? `<button type="button" data-chip="all">全部</button>` : "";
@@ -205,28 +200,28 @@ function updateEstimate() {
     els.estimate.textContent = "输入有效的手数或金额";
     return;
   }
-  const cageLow = detail.cageLow != null ? detail.cageLow : detail.price * 0.98;
-  const cageHigh = detail.cageHigh != null ? detail.cageHigh : detail.price * 1.02;
+  const sellFloor = detail.sellCageLow != null ? detail.sellCageLow : (detail.cageLow != null ? detail.cageLow : detail.price * 0.98);
+  const buyCap = detail.buyCageHigh != null ? detail.buyCageHigh : (detail.cageHigh != null ? detail.cageHigh : detail.price * 1.02);
+  const band = `买入 ≤ ${fmtPrice(buyCap)} · 卖出 ≥ ${fmtPrice(sellFloor)}`;
   if (state.orderType === "limit") {
     const limitPx = Number(els.limitPrice.value);
     if (!Number.isFinite(limitPx) || limitPx <= 0) {
-      els.estimate.textContent = `笼子 ${fmtPrice(cageLow)}~${fmtPrice(cageHigh)} · 请输入限价`;
+      els.estimate.textContent = `${band} · 请输入限价`;
       return;
     }
-    const outside = limitPx < cageLow - 1e-9 || limitPx > cageHigh + 1e-9;
-    els.estimate.textContent = outside
-      ? `限价 ${fmtPrice(limitPx)} 可挂 · 当前笼子 ${fmtPrice(cageLow)}~${fmtPrice(cageHigh)}，笼子覆盖后才会成交`
-      : `限价 ${fmtPrice(limitPx)} 常驻盘口 · 笼子 ${fmtPrice(cageLow)}~${fmtPrice(cageHigh)} · 价到即成交`;
+    if (limitPx > buyCap + 1e-9) {
+      els.estimate.textContent = `限价 ${fmtPrice(limitPx)} 高于买入上限 ${fmtPrice(buyCap)}，将连续拆成笼子内买单，直到买够或到达该限价`;
+      return;
+    }
+    if (limitPx < sellFloor - 1e-9) {
+      els.estimate.textContent = `限价 ${fmtPrice(limitPx)} 低于卖出下限 ${fmtPrice(sellFloor)}，将连续拆成笼子内卖单，直到卖够或到达该限价`;
+      return;
+    }
+    els.estimate.textContent = `限价 ${fmtPrice(limitPx)} 可挂 · ${band} · 价到即成交`;
     return;
   }
-  const impact = priceImpact(notional, detail.turnover);
-  let buyFill = detail.price * Math.exp(impact * 0.7);
-  let sellFill = detail.price * Math.exp(-impact * 0.7);
-  buyFill = Math.min(buyFill, cageHigh);
-  sellFill = Math.max(sellFill, cageLow);
   els.estimate.textContent =
-    `笼子 ${fmtPrice(cageLow)}~${fmtPrice(cageHigh)} · 冲击 ±${(impact * 100).toFixed(2)}%` +
-    ` · 买约 ${fmtPrice(buyFill)} · 卖约 ${fmtPrice(sellFill)}`;
+    "最优五档即时成交剩余撤销：只吃对手方当前 5 档，未成交部分立即撤销，不挂单";
 }
 
 function render(data) {
@@ -342,9 +337,9 @@ function render(data) {
     </tr>
   `).join("") : `<tr><td class="empty" colspan="4">暂无挂单</td></tr>`);
 
-  setHtml(els.trades, data.trades.length ? data.trades.slice(0, 30).map((row) => `
+  setHtml(els.trades, data.trades.length ? data.trades.map((row) => `
     <tr data-code="${row.code}">
-      <td>${esc(row.time.slice(-5))}</td>
+      <td>${esc(row.time.length > 8 ? `${row.time.slice(5, 10)} ${row.time.slice(-5)}` : row.time)}</td>
       <td>${esc(row.name)}</td>
       <td class="${row.side === "buy" ? "up" : "down"}">${row.side === "buy" ? "买入" : "卖出"}</td>
       <td class="num">${fmtPrice(row.price)}</td>
@@ -357,7 +352,9 @@ function render(data) {
   updateEstimate();
   drawChart();
   drawCurve(data.curve || []);
-  showOhlc(hoveredCandle() || data.candles[data.candles.length - 1]);
+  const hover = hoveredIndex();
+  const candleIndex = hover == null ? data.candles.length - 1 : hover;
+  showOhlc(data.candles[candleIndex], candleIndex);
 }
 
 function renderBook(detail) {
@@ -456,7 +453,15 @@ function renderBook(detail) {
     : `撮合定价 · ${book.levels || 1000}档`;
 }
 
-function showOhlc(candle) {
+function fmtInd(value) {
+  if (value == null || !Number.isFinite(value)) return "--";
+  const abs = Math.abs(value);
+  if (abs >= 100) return value.toFixed(1);
+  if (abs >= 1) return value.toFixed(2);
+  return value.toFixed(3);
+}
+
+function showOhlc(candle, index) {
   if (!candle) {
     els.ohlc.innerHTML = "";
     return;
@@ -471,7 +476,75 @@ function showOhlc(candle) {
     ["量", fmtCount(candle.v)],
     ["涨跌", fmtPct(pct)],
   ];
+  const series = chart.series;
+  if (series && index != null) {
+    const macd = series.macd;
+    const kdj = series.kdj;
+    if (macd && macd.dif[index] != null) {
+      cells.push(["DIF", fmtInd(macd.dif[index])], ["DEA", fmtInd(macd.dea[index])], ["MACD", fmtInd(macd.hist[index])]);
+    }
+    if (kdj && kdj.k[index] != null) {
+      cells.push(["K", fmtInd(kdj.k[index])], ["D", fmtInd(kdj.d[index])], ["J", fmtInd(kdj.j[index])]);
+    }
+  }
   els.ohlc.innerHTML = cells.map(([name, value]) => `<div><dt>${name}</dt><dd class="num">${value}</dd></div>`).join("");
+}
+
+function emaSeries(values, period) {
+  const out = new Array(values.length).fill(null);
+  const k = 2 / (period + 1);
+  let ema = null;
+  let seed = 0;
+  let count = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    const value = values[i];
+    if (value == null || !Number.isFinite(value)) continue;
+    if (ema == null) {
+      seed += value;
+      count += 1;
+      if (count === period) {
+        ema = seed / period;
+        out[i] = ema;
+      }
+    } else {
+      ema = value * k + ema * (1 - k);
+      out[i] = ema;
+    }
+  }
+  return out;
+}
+
+function macdSeries(candles) {
+  const closes = candles.map((candle) => candle.c);
+  const fast = emaSeries(closes, 12);
+  const slow = emaSeries(closes, 26);
+  const dif = closes.map((_, i) => (fast[i] != null && slow[i] != null ? fast[i] - slow[i] : null));
+  const dea = emaSeries(dif, 9);
+  const hist = dif.map((value, i) => (value != null && dea[i] != null ? (value - dea[i]) * 2 : null));
+  return { dif, dea, hist };
+}
+
+function kdjSeries(candles, n = 9) {
+  const k = new Array(candles.length).fill(null);
+  const d = new Array(candles.length).fill(null);
+  const j = new Array(candles.length).fill(null);
+  let kPrev = 50;
+  let dPrev = 50;
+  for (let i = n - 1; i < candles.length; i += 1) {
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let t = i - n + 1; t <= i; t += 1) {
+      hh = Math.max(hh, candles[t].h);
+      ll = Math.min(ll, candles[t].l);
+    }
+    const rsv = hh === ll ? 50 : ((candles[i].c - ll) / (hh - ll)) * 100;
+    kPrev = (2 / 3) * kPrev + (1 / 3) * rsv;
+    dPrev = (2 / 3) * dPrev + (1 / 3) * kPrev;
+    k[i] = kPrev;
+    d[i] = dPrev;
+    j[i] = 3 * kPrev - 2 * dPrev;
+  }
+  return { k, d, j };
 }
 
 function movingAverage(candles, period) {
@@ -493,13 +566,13 @@ function visibleWindow(candles) {
   return { start: end - count, end, count, total };
 }
 
-function hoveredCandle() {
+function hoveredIndex() {
   const data = state.last;
   if (!data || !chart.pointer || !chart.layout) return null;
   const { start, slot, left, width } = chart.layout;
   if (chart.pointer.x < left || chart.pointer.x > left + width) return null;
   const index = start + Math.floor((chart.pointer.x - left) / slot);
-  return data.candles[index] || null;
+  return data.candles[index] ? index : null;
 }
 
 function drawChart() {
@@ -523,16 +596,26 @@ function drawChart() {
   const ma5 = movingAverage(candles, 5);
   const ma10 = movingAverage(candles, 10);
   const ma20 = movingAverage(candles, 20);
+  const macd = macdSeries(candles);
+  const kdj = kdjSeries(candles);
+  chart.series = { macd, kdj };
   const view = visibleWindow(candles);
   const left = 8;
-  const right = 68;
+  const labelW = 58;
   const top = 12;
   const bottom = 22;
-  const gap = 10;
-  const plotW = Math.max(10, rect.width - left - right);
+  const gap = 6;
+  const plotW = Math.max(10, rect.width - left - labelW);
   const plotH = Math.max(10, rect.height - top - bottom);
-  const volH = Math.max(28, plotH * 0.22);
-  const priceH = plotH - volH - gap;
+  const usable = Math.max(40, plotH - gap * 3);
+  const priceH = usable * 0.52;
+  const volH = usable * 0.14;
+  const macdH = usable * 0.17;
+  const kdjH = usable * 0.17;
+  const priceTop = top;
+  const volTop = priceTop + priceH + gap;
+  const macdTop = volTop + volH + gap;
+  const kdjTop = macdTop + macdH + gap;
   const slot = plotW / view.count;
 
   let low = Infinity;
@@ -568,22 +651,42 @@ function drawChart() {
   low -= pad;
   high += pad;
 
-  chart.layout = { start: view.start, end: view.end, slot, left, width: plotW, top, priceH, low, high };
+  let macdAbs = 1e-6;
+  let kdjLo = 0;
+  let kdjHi = 100;
+  for (let i = view.start; i < view.end; i += 1) {
+    for (const series of [macd.dif, macd.dea, macd.hist]) {
+      if (series[i] != null) macdAbs = Math.max(macdAbs, Math.abs(series[i]));
+    }
+    for (const series of [kdj.k, kdj.d, kdj.j]) {
+      if (series[i] == null) continue;
+      kdjLo = Math.min(kdjLo, series[i]);
+      kdjHi = Math.max(kdjHi, series[i]);
+    }
+  }
+  const kdjPad = Math.max(2, (kdjHi - kdjLo) * 0.08);
+  kdjLo -= kdjPad;
+  kdjHi += kdjPad;
 
-  const yPrice = (value) => top + (high - value) / (high - low) * priceH;
-  const yVol = (value) => top + priceH + gap + (1 - value / volMax) * volH;
+  chart.layout = { start: view.start, end: view.end, slot, left, width: plotW, top: priceTop, priceH, low, high };
+
+  const yPrice = (value) => priceTop + (high - value) / (high - low) * priceH;
+  const yVol = (value) => volTop + (1 - value / volMax) * volH;
+  const yMacd = (value) => macdTop + (1 - (value + macdAbs) / (2 * macdAbs)) * macdH;
+  const yKdj = (value) => kdjTop + (kdjHi - value) / (kdjHi - kdjLo) * kdjH;
+  const labelX = left + plotW + 4;
 
   ctx.strokeStyle = "#243041";
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let i = 0; i <= 4; i += 1) {
-    const y = top + (priceH * i) / 4;
+    const y = priceTop + (priceH * i) / 4;
     ctx.moveTo(left, y);
     ctx.lineTo(left + plotW, y);
     const price = high - (high - low) * (i / 4);
     ctx.fillStyle = "#8b98ab";
     ctx.textAlign = "left";
-    ctx.fillText(fmtPrice(price), left + plotW + 6, y + 4);
+    ctx.fillText(fmtPrice(price), labelX, y + 4);
   }
   ctx.stroke();
 
@@ -597,11 +700,11 @@ function drawChart() {
   ctx.stroke();
   ctx.setLineDash([]);
   ctx.fillStyle = last.c >= last.o ? "#ff5d63" : "#2fce86";
-  ctx.fillRect(left + plotW + 4, lastY - 8, 58, 16);
+  ctx.fillRect(labelX - 2, lastY - 8, 54, 16);
   ctx.fillStyle = "#0b0e13";
-  ctx.fillText(fmtPrice(last.c), left + plotW + 8, lastY + 4);
+  ctx.fillText(fmtPrice(last.c), labelX + 2, lastY + 4);
 
-  function drawLine(series, color) {
+  function drawSeries(series, color, yOf) {
     ctx.beginPath();
     let started = false;
     ctx.strokeStyle = color;
@@ -609,7 +712,7 @@ function drawChart() {
     for (let i = view.start; i < view.end; i += 1) {
       if (series[i] == null) continue;
       const x = left + (i - view.start + 0.5) * slot;
-      const y = yPrice(series[i]);
+      const y = yOf(series[i]);
       if (!started) {
         ctx.moveTo(x, y);
         started = true;
@@ -625,6 +728,7 @@ function drawChart() {
     const x = left + (i - view.start + 0.5) * slot;
     const up = candle.c >= candle.o;
     const color = up ? "#ff5d63" : "#2fce86";
+    const bodyW = Math.max(1, slot * 0.66);
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = 1;
@@ -634,21 +738,56 @@ function drawChart() {
     ctx.stroke();
     const bodyTop = yPrice(Math.max(candle.o, candle.c));
     const bodyBot = yPrice(Math.min(candle.o, candle.c));
-    const bodyH = Math.max(1, bodyBot - bodyTop);
-    const bodyW = Math.max(1, slot * 0.66);
-    ctx.fillRect(x - bodyW / 2, bodyTop, bodyW, bodyH);
-    ctx.globalAlpha = 0.45;
-    ctx.fillRect(x - bodyW / 2, yVol(candle.v), bodyW, top + priceH + gap + volH - yVol(candle.v));
+    ctx.fillRect(x - bodyW / 2, bodyTop, bodyW, Math.max(1, bodyBot - bodyTop));
+    ctx.globalAlpha = 0.55;
+    ctx.fillRect(x - bodyW / 2, yVol(candle.v), bodyW, volTop + volH - yVol(candle.v));
     ctx.globalAlpha = 1;
+    const hist = macd.hist[i];
+    if (hist != null) {
+      const zero = yMacd(0);
+      const y = yMacd(hist);
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = hist >= 0 ? "#ff5d63" : "#2fce86";
+      ctx.fillRect(x - bodyW / 2, Math.min(zero, y), bodyW, Math.max(1, Math.abs(y - zero)));
+      ctx.globalAlpha = 1;
+    }
     const marks = markByKey.get(candle.key) || [];
     marks.slice(0, 4).forEach((mark, index) => {
       const y = yPrice(mark.price) + (index - (marks.length - 1) / 2) * 6;
       drawMark(ctx, x, y, mark.side === "buy");
     });
   }
-  drawLine(ma5, "#e0b15a");
-  drawLine(ma10, "#63a1ff");
-  drawLine(ma20, "#c084fc");
+  drawSeries(ma5, "#e0b15a", yPrice);
+  drawSeries(ma10, "#63a1ff", yPrice);
+  drawSeries(ma20, "#c084fc", yPrice);
+  drawSeries(macd.dif, "#e6edf6", yMacd);
+  drawSeries(macd.dea, "#f0a35e", yMacd);
+  drawSeries(kdj.k, "#7eb6ff", yKdj);
+  drawSeries(kdj.d, "#e0b15a", yKdj);
+  drawSeries(kdj.j, "#c084fc", yKdj);
+
+  ctx.strokeStyle = "#243041";
+  ctx.setLineDash([2, 3]);
+  ctx.beginPath();
+  ctx.moveTo(left, yMacd(0));
+  ctx.lineTo(left + plotW, yMacd(0));
+  for (const level of [20, 50, 80]) {
+    if (level < kdjLo || level > kdjHi) continue;
+    ctx.moveTo(left, yKdj(level));
+    ctx.lineTo(left + plotW, yKdj(level));
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = "#8b98ab";
+  ctx.textAlign = "left";
+  ctx.fillText("量", left + 2, volTop + 11);
+  ctx.fillText("MACD", left + 2, macdTop + 11);
+  ctx.fillText("KDJ", left + 2, kdjTop + 11);
+  ctx.fillText(fmtInd(macdAbs), labelX, macdTop + 11);
+  ctx.fillText(fmtInd(-macdAbs), labelX, macdTop + macdH);
+  ctx.fillText(fmtInd(kdjHi), labelX, kdjTop + 11);
+  ctx.fillText("50", labelX, yKdj(50) + 4);
 
   ctx.fillStyle = "#8b98ab";
   const ticks = plotW < 380 ? 2 : plotW < 560 ? 3 : 4;
@@ -660,25 +799,27 @@ function drawChart() {
     if (i === 0) ctx.textAlign = "left";
     else if (i === ticks - 1) ctx.textAlign = "right";
     else ctx.textAlign = "center";
-    const labelX = i === 0 ? left : i === ticks - 1 ? left + plotW : x;
-    ctx.fillText(candle.t, labelX, rect.height - 6);
+    const tickX = i === 0 ? left : i === ticks - 1 ? left + plotW : x;
+    ctx.fillText(candle.t, tickX, rect.height - 6);
   }
 
+  const paneBottom = kdjTop + kdjH;
   if (chart.pointer && chart.pointer.x >= left && chart.pointer.x <= left + plotW) {
     const index = view.start + Math.min(view.count - 1, Math.max(0, Math.floor((chart.pointer.x - left) / slot)));
     const x = left + (index - view.start + 0.5) * slot;
     ctx.strokeStyle = "rgba(230,237,246,0.35)";
     ctx.setLineDash([2, 2]);
     ctx.beginPath();
-    ctx.moveTo(x, top);
-    ctx.lineTo(x, top + priceH + gap + volH);
-    if (chart.pointer.y >= top && chart.pointer.y <= top + priceH) {
-      ctx.moveTo(left, chart.pointer.y);
-      ctx.lineTo(left + plotW, chart.pointer.y);
+    ctx.moveTo(x, priceTop);
+    ctx.lineTo(x, paneBottom);
+    const py = chart.pointer.y;
+    if (py >= priceTop && py <= paneBottom) {
+      ctx.moveTo(left, py);
+      ctx.lineTo(left + plotW, py);
     }
     ctx.stroke();
     ctx.setLineDash([]);
-    showOhlc(candles[index]);
+    showOhlc(candles[index], index);
   }
 }
 
@@ -756,14 +897,40 @@ async function place(side) {
   els.buy.disabled = true;
   els.sell.disabled = true;
   try {
-    const response = await fetch("/api/order", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const result = await response.json();
-    toast(result.ok ? result.message : result.error, result.ok ? "ok" : "bad");
-    await poll();
+    let body = payload;
+    let filled = 0;
+    let guard = 0;
+    let last = null;
+    while (guard < 500) {
+      guard += 1;
+      const response = await fetch("/api/order", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      last = result;
+      if (!result.ok) {
+        toast(filled > 0 ? `${result.error}（已成交 ${filled} 手）` : result.error, "bad");
+        await poll();
+        return;
+      }
+      filled += Number(result.filledLots) || 0;
+      if (els.estimate) els.estimate.textContent = result.message;
+      await poll();
+      if (!result.continue) break;
+      const next = { symbol: payload.symbol, side, type: payload.type, price: payload.price };
+      if (result.remainingLots != null) next.lots = result.remainingLots;
+      else if (result.remainingAmount != null) next.amount = result.remainingAmount;
+      else break;
+      body = next;
+    }
+    if (last && last.ok) {
+      const summary = filled > 0 && guard > 1
+        ? `${last.message}（共 ${guard} 笔，成交 ${filled} 手）`
+        : last.message;
+      toast(summary, "ok");
+    }
   } catch (error) {
     toast("下单失败，请确认服务还在运行", "bad");
   } finally {
@@ -921,7 +1088,9 @@ function bind() {
     if (!chart.drag) {
       chart.pointer = null;
       drawChart();
-      if (state.last) showOhlc(state.last.candles[state.last.candles.length - 1]);
+      if (state.last && state.last.candles.length) {
+        showOhlc(state.last.candles[state.last.candles.length - 1], state.last.candles.length - 1);
+      }
     }
   });
   canvas.addEventListener("wheel", (event) => {

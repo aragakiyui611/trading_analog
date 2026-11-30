@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from engine import Market
+from orders import OrderSystem
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -18,6 +19,7 @@ HOST = "0.0.0.0"
 PORT = 10001
 
 market = Market()
+orders = OrderSystem(market)
 runner_state = {"speed": 4, "stop": False}
 runner_lock = threading.Lock()
 
@@ -73,7 +75,7 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send(400, {"ok": False, "error": "手数、金额或价格无效"})
                 return
-            result = market.order(
+            result = orders.submit(
                 str(payload.get("symbol") or ""),
                 str(payload.get("side") or ""),
                 lots,

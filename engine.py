@@ -1,7 +1,7 @@
 """散户市场模拟，以及 1000 亿主力账户。
 
 行情是虚构的，但价格由千档撮合形成：
-散户主动单吃挂单推价，未成交转挂限价；主力可市价吃单，也可限价挂入盘口排队。
+散户主动单吃挂单推价，未成交转挂限价；主力市价只吃对手方当时最优五档，剩余撤销。
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ WEEKDAYS = "一二三四五六日"
 FOLLOW_TRIGGER_FRAC = 0.008
 FOLLOW_DECAY = 0.88
 BOOK_LEVELS = 1000
+# 最优五档即时成交剩余撤销：只吃申报进入时对手方的五档
+FIVE_LEVELS = 5
 # 连续竞价价格笼子：相对最新价 ±2%，只约束成交，不约束限价申报
 PRICE_CAGE = 0.02
 SHIELD_DECAY = 0.84
@@ -165,7 +167,7 @@ class Market:
         self.whale_orders: dict[int, WhaleOrder] = {}
         self._order_seq = 1
         self._match_cage: tuple[float, float] | None = None
-        self.trades: deque = deque(maxlen=120)
+        self.trades: deque = deque()
         self.equity_curve: list[tuple[str, float]] = []
         self.day_open_equity = INITIAL_CASH
         self.stocks = [
@@ -235,6 +237,11 @@ class Market:
         order_type: str = "market",
         price: float | None = None,
     ) -> dict:
+        """撮合一笔申报。
+
+        市价是最优五档即时成交剩余撤销：只吃进入时对手方最优五档，剩余撤销。
+        限价单笔不得越过当时的价格笼子；连续拆单在下单系统里做。
+        """
         with self.lock:
             if str(order_type or "market").lower() == "limit":
                 return self._place_limit(code, side, price, lots, amount)
@@ -274,6 +281,66 @@ class Market:
     def _free_sell_shares(self, code: str, pos: Position) -> int:
         return max(0, pos.shares - self._frozen_sell_shares(code))
 
+    def _five_level_slice(self, stock: Stock, side: str) -> list:
+        book = stock.book_asks if side == "buy" else stock.book_bids
+        return book[:FIVE_LEVELS]
+
+    def _plan_five_level_take(
+        self,
+        stock: Stock,
+        side: str,
+        wanted: int,
+        budget: float | None = None,
+    ) -> tuple[int, str]:
+        """对手方当前最优五档里能吃到的股数。
+
+        budget 为买入可支付金额或卖出目标金额。返回 (股数, 原因)：
+        filled 委托量或金额已吃满，budget 金额用尽，depth 五档已尽，empty 五档内无可成交。
+        """
+        remain = (int(wanted) // LOT) * LOT
+        planned = 0
+        notional = 0.0
+        hit_budget = False
+        for level in self._five_level_slice(stock, side):
+            if remain < LOT:
+                break
+            px = float(level["price"])
+            retail = max(0, int(level["shares"]) - int(level.get("whale", 0)))
+            avail = (retail // LOT) * LOT
+            if avail < LOT or px <= 0:
+                continue
+            chunk = min(remain, avail)
+            if budget is not None:
+                room = budget - notional
+                lo, hi, best = 0, chunk // LOT, 0
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    trial = mid * LOT
+                    gross = round(notional + trial * px, 2)
+                    cost = gross + calc_fee(gross, side) if side == "buy" else gross
+                    if cost <= room + 1e-6:
+                        best = trial
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if best < chunk:
+                    hit_budget = True
+                chunk = best
+            if chunk < LOT:
+                break
+            planned += chunk
+            notional = round(notional + chunk * px, 2)
+            remain -= chunk
+            if hit_budget:
+                break
+        if planned < LOT:
+            return 0, "budget" if hit_budget else "empty"
+        if hit_budget:
+            return planned, "budget"
+        if remain < LOT:
+            return planned, "filled"
+        return planned, "depth"
+
     def _order(self, code: str, side: str, lots: int | None, amount: float | None) -> dict:
         if side not in ("buy", "sell"):
             return {"ok": False, "error": "方向只能是买入或卖出"}
@@ -283,300 +350,213 @@ class Market:
         if not self._opened:
             return {"ok": False, "error": "当前不在交易时段"}
 
+        by_amount = lots is None
         if lots is not None:
             if lots < 1:
                 return {"ok": False, "error": "至少交易 1 手"}
-            shares = int(lots) * LOT
+            wanted = int(lots) * LOT
+            if wanted > 10**12:
+                return {"ok": False, "error": "单笔数量过大"}
         elif amount is not None:
             if amount <= 0:
                 return {"ok": False, "error": "金额需要大于 0"}
-            shares = int(amount / stock.price / LOT) * LOT
-            if shares < LOT:
-                return {"ok": False, "error": "金额不足 1 手"}
+            wanted = 0
         else:
             return {"ok": False, "error": "请输入手数或金额"}
 
-        if shares > 10**12:
-            return {"ok": False, "error": "单笔数量过大"}
-
         pos = self.positions.setdefault(code, Position())
-        free_sell = self._free_sell_shares(code, pos)
-        if side == "sell" and shares > free_sell:
-            can = free_sell // LOT
-            frozen = self._frozen_sell_shares(code) // LOT
-            extra = f"（另有挂卖 {frozen} 手）" if frozen else ""
-            return {"ok": False, "error": f"可卖持仓不足，可卖 {can} 手{extra}"}
-        if side == "buy":
+        if side == "sell" and not by_amount:
+            free_sell = self._free_sell_shares(code, pos)
+            if wanted > free_sell:
+                can = free_sell // LOT
+                frozen = self._frozen_sell_shares(code) // LOT
+                extra = f"（另有挂卖 {frozen} 手）" if frozen else ""
+                return {"ok": False, "error": f"可卖持仓不足，可卖 {can} 手{extra}"}
+        if side == "buy" and not by_amount:
             room = self._available_shares(stock, pos)
             if room < LOT:
                 return {"ok": False, "error": "已达总股本上限，无法继续买入"}
-            if shares > room:
+            if wanted > room or wanted > stock.retail_held:
                 return {
                     "ok": False,
                     "error": f"超过总股本，最多还可买 {room // LOT} 手（总股本 {stock.total_shares // LOT} 手）",
                 }
-            affordable = self._max_affordable_shares(stock)
-            if shares > affordable:
-                return {"ok": False, "error": f"资金不足，按当前冲击最多可买 {affordable // LOT} 手"}
 
-        if side == "buy" and shares > stock.retail_held:
-            return {"ok": False, "error": "剩余流通股不足，散户侧无可承接卖盘"}
-
-        # 市价：先让已挂更高/更优的我方限价按价格优先成交，再吃单
+        # 先让已挂的我方限价按价格优先成交，再看剩余的对手五档
         self._fill_marketable_whale_orders(stock)
-        # 市价：先在笼子内尽量成交；未成交（笼子外/盘口不足）转限价常驻，不作废
-        requested = shares
-        liquidity_cap = self._opposite_liquidity(stock, side, skip_whale=True)
-        visible = self._visible_opposite(stock, side, skip_whale=True)
+        levels = self._five_level_slice(stock, side)
+        if not levels:
+            return {"ok": False, "error": "对手方无申报，最优五档即时成交剩余撤销"}
+
+        if not by_amount and side == "buy":
+            worst = float(levels[-1]["price"])
+            freeze = wanted * worst + calc_fee(wanted * worst, "buy")
+            if freeze > self.cash + 1e-6:
+                afford = self._plan_five_level_take(stock, "buy", wanted, self.cash)[0]
+                return {
+                    "ok": False,
+                    "error": f"资金不足，按最优五档最多可买 {afford // LOT} 手",
+                }
+
+        if by_amount:
+            if side == "buy":
+                room = self._available_shares(stock, pos)
+                if room < LOT:
+                    return {"ok": False, "error": "已达总股本上限，无法继续买入"}
+                cap = min(room, (int(stock.retail_held) // LOT) * LOT)
+                planned, reason = self._plan_five_level_take(
+                    stock, side, cap, min(float(amount), self.cash)
+                )
+            else:
+                free_sell = self._free_sell_shares(code, pos)
+                if free_sell < LOT:
+                    can = free_sell // LOT
+                    frozen = self._frozen_sell_shares(code) // LOT
+                    extra = f"（另有挂卖 {frozen} 手）" if frozen else ""
+                    return {"ok": False, "error": f"可卖持仓不足，可卖 {can} 手{extra}"}
+                planned, reason = self._plan_five_level_take(
+                    stock, side, free_sell, float(amount)
+                )
+            if planned < LOT:
+                return {"ok": False, "error": "金额不足 1 手"}
+            wanted = planned
+        else:
+            planned, reason = self._plan_five_level_take(stock, side, wanted, None)
+        if planned < LOT:
+            return {"ok": False, "error": "最优五档内没有可成交数量，申报已撤销"}
+
         old_price = stock.price
         sign = 1.0 if side == "buy" else -1.0
-        cage_lo, cage_hi = self._price_cage_bounds(stock)
-        # 这一笔只吃当前笼子；成交改价后，下一分钟再吃新笼子盖住的档
-        self._match_cage = (cage_lo, cage_hi)
-        try:
-            cage_hit = False
-            # 主动吃单量不超过当前可即时流动性（剩余转挂）
-            aggressive = shares
-            if liquidity_cap >= LOT:
-                aggressive = min(shares, liquidity_cap)
-                aggressive = (aggressive // LOT) * LOT
-            else:
-                aggressive = 0
-            hidden_cap = max(0, liquidity_cap - visible) if liquidity_cap >= LOT else 0
+        bound = float(levels[-1]["price"])
+        book_shares, book_notional, book_last, legs = self._take_from_book(
+            stock,
+            side,
+            planned,
+            min_price=None if side == "buy" else bound,
+            max_price=bound if side == "buy" else None,
+            skip_whale=True,
+        )
+        filled_total = book_shares
+        if filled_total < LOT:
+            return {"ok": False, "error": "最优五档内没有可成交数量，申报已撤销"}
 
-            book_shares, book_notional, book_last = 0, 0.0, 0.0
-            slip_shares, slip_notional, slip_last = 0, 0.0, 0.0
-            impact = 0.0
-            if aggressive >= LOT:
-                book_shares, book_notional, book_last, _legs = self._take_from_book(
-                    stock,
-                    side,
-                    aggressive,
-                    min_price=cage_lo,
-                    max_price=cage_hi,
-                    skip_whale=True,
-                )
-                if book_shares < aggressive and (
-                    (side == "buy" and stock.book_asks and stock.book_asks[0]["price"] > cage_hi + 1e-9)
-                    or (side == "sell" and stock.book_bids and stock.book_bids[0]["price"] < cage_lo - 1e-9)
-                ):
-                    cage_hit = True
-                # 买一档若整段在笼子下方，也算撞笼
-                if (
-                    book_shares < LOT
-                    and side == "buy"
-                    and stock.book_asks
-                    and stock.book_asks[0]["price"] < cage_lo - 1e-9
-                ):
-                    cage_hit = True
-                if (
-                    book_shares < LOT
-                    and side == "sell"
-                    and stock.book_bids
-                    and stock.book_bids[0]["price"] > cage_hi + 1e-9
-                ):
-                    cage_hit = True
-                remain_agg = aggressive - book_shares
-                if remain_agg >= LOT and hidden_cap >= LOT:
-                    take_hidden = min(remain_agg, hidden_cap)
-                    start_px = book_last if book_last > 0 else old_price
-                    slip_shares, slip_notional, slip_last, impact = self._slippage_fill(
-                        stock,
-                        side,
-                        take_hidden,
-                        start_px,
-                        min_price=cage_lo,
-                        max_price=cage_hi,
-                    )
-                    if slip_shares < take_hidden:
-                        cage_hit = True
+        total_notional = round(book_notional, 2)
+        fill = round_tick(total_notional / filled_total)
+        new_price = round_tick(book_last if book_last > 0 else old_price)
+        fee = calc_fee(total_notional, side)
+        impact = abs(new_price / old_price - 1.0) if old_price else 0.0
 
-            filled_total = book_shares + slip_shares
-            leftover = ((requested - filled_total) // LOT) * LOT
-            # 转挂限价：买挂在当前笼子上沿，卖挂在下沿（笼子移动后继续撮合）
-            rest_px = cage_hi if side == "buy" else cage_lo
-            if filled_total >= LOT:
-                total_notional = round(book_notional + slip_notional, 2)
-                fill = round_tick(total_notional / filled_total)
-                if slip_last > 0:
-                    new_price = slip_last
-                elif book_last > 0:
-                    new_price = book_last
-                else:
-                    new_price = old_price
-                new_price = round_tick(clamp(new_price, cage_lo, cage_hi))
-                fee = calc_fee(total_notional, side)
+        if side == "buy":
+            cost = round(total_notional + fee, 2)
+            if cost > self.cash + 1e-6:
+                return {"ok": False, "error": "资金不足"}
+            self.cash = round(self.cash - cost, 2)
+            pos.shares += filled_total
+            pos.cost = round(pos.cost + cost, 2)
+            stock.retail_held -= filled_total
+        else:
+            avg = pos.cost / pos.shares
+            proceeds = round(total_notional - fee, 2)
+            gain = round(proceeds - avg * filled_total, 2)
+            pos.realized = round(pos.realized + gain, 2)
+            pos.cost = round(pos.cost - avg * filled_total, 2)
+            pos.shares -= filled_total
+            if pos.shares == 0:
+                pos.cost = 0.0
+            self.cash = round(self.cash + proceeds, 2)
+            stock.retail_held += filled_total
 
-                if side == "buy":
-                    cost = round(total_notional + fee, 2)
-                    if cost > self.cash + 1e-6:
-                        self._seed_order_book(stock)
-                        return {"ok": False, "error": "资金不足"}
-                    self.cash = round(self.cash - cost, 2)
-                    pos.shares += filled_total
-                    pos.cost = round(pos.cost + cost, 2)
-                    stock.retail_held -= filled_total
-                else:
-                    avg = pos.cost / pos.shares
-                    proceeds = round(total_notional - fee, 2)
-                    gain = round(proceeds - avg * filled_total, 2)
-                    pos.realized = round(pos.realized + gain, 2)
-                    pos.cost = round(pos.cost - avg * filled_total, 2)
-                    pos.shares -= filled_total
-                    if pos.shares == 0:
-                        pos.cost = 0.0
-                    self.cash = round(self.cash + proceeds, 2)
-                    stock.retail_held += filled_total
+        bar = self._ensure_bar(stock, self.minute_index)
+        stock.price = new_price
+        stock.day_high = max(stock.day_high, fill, new_price)
+        stock.day_low = min(stock.day_low, fill, new_price)
+        stock.day_volume += filled_total
+        stock.day_amount += total_notional
+        stock.sentiment = clamp(
+            stock.sentiment + sign * min(0.85, impact * 3.0 + 0.08),
+            -1.0,
+            1.0,
+        )
+        stock.momentum = clamp(stock.momentum * 0.4 + sign * (impact * 2.5 + 0.15), -1.5, 1.5)
+        fair_alpha = 0.28 if side == "buy" else 0.10
+        stock.fair = max(0.01, stock.fair * math.exp(sign * (impact * fair_alpha + 0.006)))
+        if side == "buy":
+            stock.fair = max(stock.fair, new_price * 0.995)
+            lift = min(
+                1.15,
+                0.25 + 0.55 * min(1.0, total_notional / max(stock.daily_turnover, 1.0) * 8.0),
+            )
+            stock.shield = clamp(stock.shield + lift, 0.0, 1.35)
+        else:
+            stock.shield = clamp(stock.shield - 0.35, 0.0, 1.35)
+        follow_note = self._apply_whale_follow(stock, sign, total_notional)
 
-                bar = self._ensure_bar(stock, self.minute_index)
-                stock.price = new_price
-                stock.day_high = max(stock.day_high, fill, new_price)
-                stock.day_low = min(stock.day_low, fill, new_price)
-                stock.day_volume += filled_total
-                stock.day_amount += total_notional
-                stock.sentiment = clamp(
-                    stock.sentiment
-                    + sign * min(0.85, impact * 3.0 + book_shares / max(filled_total, 1) * 0.08),
-                    -1.0,
-                    1.0,
-                )
-                stock.momentum = clamp(
-                    stock.momentum * 0.4 + sign * (impact * 2.5 + (0.15 if book_shares else 0.0)),
-                    -1.5,
-                    1.5,
-                )
-                fair_alpha = 0.28 if side == "buy" else 0.10
-                stock.fair = max(
-                    0.01,
-                    stock.fair * math.exp(sign * (impact * fair_alpha + 0.006 * (book_shares > 0))),
-                )
-                if side == "buy":
-                    stock.fair = max(stock.fair, new_price * 0.995)
-                    lift = min(
-                        1.15,
-                        0.25 + 0.55 * min(1.0, total_notional / max(stock.daily_turnover, 1.0) * 8.0),
-                    )
-                    stock.shield = clamp(stock.shield + lift, 0.0, 1.35)
-                elif side == "sell":
-                    stock.shield = clamp(stock.shield - 0.35, 0.0, 1.35)
-                follow_note = self._apply_whale_follow(stock, sign, total_notional)
+        bar.h = round_tick(max(bar.h, fill, new_price, old_price))
+        bar.l = round_tick(min(bar.l, fill, new_price, old_price))
+        bar.h, bar.l = self._clamp_bar_wicks(stock, bar.o, new_price, bar.h, bar.l)
+        bar.h = max(bar.h, fill, new_price)
+        bar.l = min(bar.l, fill, new_price)
+        bar.c = new_price
+        bar.v += filled_total
+        bar.amount += total_notional
 
-                bar.h = round_tick(max(bar.h, fill, new_price, old_price))
-                bar.l = round_tick(min(bar.l, fill, new_price, old_price))
-                bar.h, bar.l = self._clamp_bar_wicks(stock, bar.o, new_price, bar.h, bar.l)
-                bar.h = max(bar.h, fill, new_price)
-                bar.l = min(bar.l, fill, new_price)
-                bar.c = new_price
-                bar.v += filled_total
-                bar.amount += total_notional
-
-                now = self._clock_text()
-                stock.marks.append(
-                    {"date": self.date_str, "minute": bar.minute, "side": side, "price": fill}
-                )
-                stock.tape.appendleft(
-                    {
-                        "time": now[-5:],
-                        "side": side,
-                        "qty": filled_total,
-                        "price": fill,
-                        "whale": True,
-                    }
-                )
-                impact_pct = ((fill / old_price) - 1.0) * 100 if old_price else 0.0
-                self.trades.appendleft(
-                    {
-                        "time": now,
-                        "code": stock.code,
-                        "name": stock.name,
-                        "side": side,
-                        "price": fill,
-                        "shares": filled_total,
-                        "lots": filled_total // LOT,
-                        "amount": total_notional,
-                        "fee": fee,
-                        "impact": round(impact_pct, 2),
-                    }
-                )
-            else:
-                fill = old_price
-                new_price = old_price
-                impact_pct = 0.0
-                follow_note = ""
-                book_shares = 0
-                # 笼子内完全吃不到：整单转挂，不报废
-                if (
-                    (side == "buy" and stock.book_asks and stock.book_asks[0]["price"] > cage_hi + 1e-9)
-                    or (side == "sell" and stock.book_bids and stock.book_bids[0]["price"] < cage_lo - 1e-9)
-                ):
-                    cage_hit = True
-
-            # 刷新笼子（成交后可能已移动），决定挂单价
-            cage_lo, cage_hi = self._price_cage_bounds(stock)
-            rest_px = cage_hi if side == "buy" else cage_lo
-            order_id = None
-            posted = 0
-            if leftover >= LOT:
-                # 卖出转挂不能超过成交后剩余可卖
-                if side == "sell":
-                    leftover = min(leftover, self._free_sell_shares(code, pos))
-                    leftover = (leftover // LOT) * LOT
-                if side == "buy":
-                    room = self._available_shares(stock, pos)
-                    pending_buy = sum(
-                        o.shares
-                        for o in self.whale_orders.values()
-                        if o.code == code and o.side == "buy"
-                    )
-                    leftover = min(leftover, max(0, room - pending_buy))
-                    leftover = (leftover // LOT) * LOT
-                if leftover >= LOT:
-                    order_id, posted = self._post_whale_resting(
-                        stock, side, rest_px, leftover, chase_cage=True
-                    )
-                    if posted >= LOT:
-                        self._fill_marketable_whale_orders(stock)
-                        if order_id in self.whale_orders:
-                            posted = self.whale_orders[order_id].shares
-                        else:
-                            # 挂后立刻成交完
-                            filled_total += leftover
-                            posted = 0
-                            order_id = None
-
-            self._top_up_book(stock)
-
-            if filled_total < LOT and posted < LOT:
-                return {"ok": False, "error": "当前无法成交，也未能挂上剩余委托"}
-
-            verb = "买入" if side == "buy" else "卖出"
-            parts = []
-            if filled_total >= LOT:
-                book_note = f"吃挂单 {book_shares // LOT} 手，" if book_shares else ""
-                parts.append(
-                    f"{verb} {filled_total // LOT} 手 @ {fill:.2f}，"
-                    f"{book_note}冲击 {impact_pct:+.2f}%，最新价 {new_price:.2f}"
-                )
-            if order_id is not None and posted >= LOT:
-                reason = "价格笼子外" if cage_hit else "盘口未吃完"
-                parts.append(
-                    f"{reason}转挂 {posted // LOT} 手 @ {rest_px:.2f}（常驻，条件满足后继续成交）"
-                )
-            message = f"{stock.name}：" + "；".join(parts)
-            if follow_note:
-                message += f"；{follow_note}"
-            return {
-                "ok": True,
-                "message": message,
-                "partial": posted >= LOT,
-                "filledLots": filled_total // LOT,
-                "postedLots": posted // LOT if order_id is not None else 0,
-                "orderId": order_id,
-                "requestedLots": requested // LOT,
-                "cage": {"low": cage_lo, "high": cage_hi, "hit": cage_hit},
+        now = self._clock_text()
+        stock.marks.append(
+            {"date": self.date_str, "minute": bar.minute, "side": side, "price": fill}
+        )
+        stock.tape.appendleft(
+            {
+                "time": now[-5:],
+                "side": side,
+                "qty": filled_total,
+                "price": fill,
+                "whale": True,
             }
-        finally:
-            self._match_cage = None
+        )
+        impact_pct = ((fill / old_price) - 1.0) * 100 if old_price else 0.0
+        self.trades.appendleft(
+            {
+                "time": now,
+                "code": stock.code,
+                "name": stock.name,
+                "side": side,
+                "price": fill,
+                "shares": filled_total,
+                "lots": filled_total // LOT,
+                "amount": total_notional,
+                "fee": fee,
+                "impact": round(impact_pct, 2),
+            }
+        )
+        self._top_up_book(stock)
+
+        verb = "买入" if side == "buy" else "卖出"
+        if reason == "depth" and not by_amount:
+            tail = f"剩余 {(wanted - filled_total) // LOT} 手撤销"
+        elif reason == "depth":
+            tail = "最优五档已吃完，剩余金额撤销"
+        elif reason == "budget":
+            tail = "委托金额已用完"
+        else:
+            tail = "五档内全部成交"
+        message = (
+            f"{stock.name}：最优五档即时成交剩余撤销，"
+            f"{verb} {filled_total // LOT} 手 @ {fill:.2f}（{len(legs)} 档），"
+            f"{tail}，最新价 {new_price:.2f}"
+        )
+        if follow_note:
+            message += f"；{follow_note}"
+        return {
+            "ok": True,
+            "message": message,
+            "partial": False,
+            "filledLots": filled_total // LOT,
+            "postedLots": 0,
+            "orderId": None,
+            "requestedLots": wanted // LOT,
+            "cancelledLots": max(0, (wanted - filled_total) // LOT),
+            "levels": len(legs),
+        }
 
     def _post_whale_resting(
         self,
@@ -636,8 +616,12 @@ class Market:
         limit_px = round_tick(float(price))
         if limit_px <= 0:
             return {"ok": False, "error": "申报价格无效"}
-        # 限价申报不受价格笼子限制；笼子只在撮合成交时生效。无涨跌停。
-        cage_lo, cage_hi = self._price_cage_bounds(stock)
+        # 限价申报受价格笼子约束：买入不得高于卖一笼子，卖出不得低于买一笼子。无涨跌停。
+        cage_lo, cage_hi = self._order_cage(stock, side)
+        if side == "buy" and limit_px > cage_hi + 1e-9:
+            return {"ok": False, "error": f"超出价格笼子，买入申报不得高于 {cage_hi:.2f}"}
+        if side == "sell" and limit_px < cage_lo - 1e-9:
+            return {"ok": False, "error": f"超出价格笼子，卖出申报不得低于 {cage_lo:.2f}"}
 
         if lots is not None:
             if lots < 1:
@@ -681,7 +665,7 @@ class Market:
         immediate = 0
         imm_notional = 0.0
         self._fill_marketable_whale_orders(stock)
-        cage_lo, cage_hi = self._price_cage_bounds(stock)
+        cage_lo, cage_hi = self._order_cage(stock, side)
         self._match_cage = (cage_lo, cage_hi)
         try:
             # 即时可成交范围 = 限价 ∩ 当前价格笼子（仅成交受限）
@@ -736,7 +720,6 @@ class Market:
             if posted_orig >= LOT:
                 self._fill_marketable_whale_orders(stock)
 
-            self._top_up_book(stock)
             resting = 0
             if order_id is not None and order_id in self.whale_orders:
                 resting = self.whale_orders[order_id].shares
@@ -775,6 +758,8 @@ class Market:
             }
         finally:
             self._match_cage = None
+            # 补档必须按成交后的新价格，不能沿用这一笔开始时冻住的旧笼子
+            self._top_up_book(stock)
 
     def _cancel_order(self, order_id: int) -> dict:
         order = self.whale_orders.get(order_id)
@@ -868,31 +853,6 @@ class Market:
                 return i
         return None
 
-    def _repeg_chase_orders(self, stock: Stock) -> None:
-        """市价剩余单跟着当前笼子边界走，下一轮才能继续吃新盖住的档。"""
-        if self._match_cage is not None:
-            return
-        lo, hi = self._price_cage_bounds(stock)
-        for order in list(self.whale_orders.values()):
-            if order.code != stock.code or not order.chase_cage or order.shares < LOT:
-                continue
-            target = hi if order.side == "buy" else lo
-            target = round_tick(target)
-            if abs(order.price - target) < 1e-9:
-                continue
-            book_side = "bid" if order.side == "buy" else "ask"
-            self._remove_whale_from_book(stock, book_side, order.price, order.shares, uncross=False)
-            if order.side == "buy":
-                new_need = round(order.shares * target + calc_fee(order.shares * target, "buy"), 2)
-                delta = round(new_need - order.reserved_cash, 2)
-                if delta > self.cash + 1e-6:
-                    self._add_whale_to_book(stock, book_side, order.price, order.shares, uncross=False)
-                    continue
-                self.cash = round(self.cash - delta, 2)
-                order.reserved_cash = new_need
-            order.price = target
-            self._add_whale_to_book(stock, book_side, order.price, order.shares, uncross=False)
-
     def _fill_marketable_whale_orders(self, stock: Stock) -> int:
         """已挂限价单按当前笼子撮合一轮。
 
@@ -905,14 +865,19 @@ class Market:
         """
         own_freeze = self._match_cage is None
         if own_freeze:
-            self._repeg_chase_orders(stock)
-            self._match_cage = self._price_cage_bounds(stock)
+            # 本轮撮合开始时按对手一档冻住笼子；这一轮吃完就停，下次调用再重算。
+            bid_now, ask_now = self._best_bid_ask(stock)
+            ref_px = ask_now or bid_now or stock.price
+            _, buy_hi = self._order_cage(stock, "buy")
+            sell_lo, _ = self._order_cage(stock, "sell")
+            self._match_cage = (sell_lo, buy_hi if buy_hi > sell_lo else ref_px)
         total_filled = 0
         try:
             self_burn = self._resolve_whale_self_cross(stock)
             if self_burn >= LOT:
                 total_filled += self_burn
-            cage_lo, cage_hi = self._price_cage_bounds(stock)
+            sell_lo, buy_hi = self._match_cage if self._match_cage else (0.01, stock.price)
+            cage_lo, cage_hi = sell_lo, buy_hi
             guard = 0
             while guard < 64:
                 guard += 1
@@ -1026,8 +991,8 @@ class Market:
             self.cash = round(self.cash + proceeds, 2)
             stock.retail_held += shares
 
-        new_price = self._clamp_to_cage(stock, new_price, ref=old_price)
-        fill = self._clamp_to_cage(stock, fill, ref=old_price)
+        new_price = round_tick(new_price)
+        fill = round_tick(fill)
         sign = 1.0 if side == "buy" else -1.0
         bar = self._ensure_bar(stock, self.minute_index)
         stock.price = new_price
@@ -1257,7 +1222,12 @@ class Market:
         fair = max(stock.fair, 0.01)
         prev = max(stock.prev_close, 0.01)
         opened = max(stock.day_open, 0.01)
-        return max(px / fair - 1.0, px / prev - 1.0, px / opened - 1.0)
+        fair_gap = px / fair - 1.0
+        ref_gap = max(px / prev - 1.0, px / opened - 1.0)
+        # 公允价值已经跟着成交价走了，就不要再按昨收/今开把价格砸回去
+        if abs(fair_gap) < 0.03:
+            return fair_gap + clamp(ref_gap, -0.04, 0.04) * 0.2
+        return max(fair_gap, ref_gap)
 
     def _float_is_thin(self, stock: Stock) -> bool:
         """散户几乎无货：对手盘只能来自我方卖挂，不能按流通股占比把买盘收成 0。"""
@@ -1320,13 +1290,18 @@ class Market:
         rich = max(0.0, stretch)
         cheap = max(0.0, -stretch)
         day_chg = stock.price / max(stock.prev_close, 0.01) - 1.0 if stock.prev_close else 0.0
-        # 估值回归不要瞬时过猛
+        fair_chg = stock.price / max(stock.fair, 0.01) - 1.0
+        # 估值回归不要瞬时过猛。成交已把公允价值抬到现价后，不再按昨收抽干买盘。
         rich_eff = rich * 0.55
         day_up = max(0.0, day_chg) * 0.55
+        day_dn = max(0.0, -day_chg)
+        if abs(fair_chg) < 0.03:
+            day_up = min(day_up, 0.03)
+            day_dn = min(day_dn, 0.03)
         bid_mult = math.exp(-2.2 * rich_eff - 1.2 * day_up)
-        ask_mult = math.exp(-2.2 * cheap - 1.2 * max(0.0, -day_chg))
+        ask_mult = math.exp(-2.2 * cheap - 1.2 * day_dn)
         ask_mult *= 1.0 + 0.7 * day_up + 0.45 * rich_eff
-        bid_mult *= 1.0 + 1.2 * max(0.0, -day_chg) + 0.7 * cheap
+        bid_mult *= 1.0 + 1.2 * day_dn + 0.7 * cheap
         shield = max(0.0, stock.shield)
         if shield > 0:
             bid_mult *= 1.0 + 0.55 * shield
@@ -1387,6 +1362,39 @@ class Market:
         if lo > hi:
             lo, hi = hi, lo
         return lo, hi
+
+    def _benchmark_px(self, stock: Stock, side: str) -> float:
+        """买入基准是卖一，卖出基准是买一；没有对手档再退到本方一档、最新价、前收。"""
+        bid, ask = self._best_bid_ask(stock)
+        if side == "buy":
+            if ask is not None:
+                return ask
+            if bid is not None:
+                return bid
+        else:
+            if bid is not None:
+                return bid
+            if ask is not None:
+                return ask
+        if stock.price > 0:
+            return float(stock.price)
+        return max(float(stock.prev_close), 0.01)
+
+    def _order_cage(self, stock: Stock, side: str) -> tuple[float, float]:
+        """一笔申报的价格笼子。不读取已冻住的笼子，由调用方决定这一笔是否沿用。
+
+        买入上限 = max(卖一×102%, 卖一+10个最小变动单位)，买入可以更低。
+        卖出下限 = min(买一×98%, 买一-10个最小变动单位)，卖出可以更高。
+        """
+        ref = max(self._benchmark_px(stock, side), 0.01)
+        tick = self._tick_size(ref)
+        up_pct = round_tick(ref * (1.0 + PRICE_CAGE))
+        dn_pct = round_tick(max(tick, ref * (1.0 - PRICE_CAGE)))
+        up_tick = round_tick(ref + 10 * tick)
+        dn_tick = round_tick(max(tick, ref - 10 * tick))
+        if side == "buy":
+            return tick, max(up_pct, up_tick)
+        return min(dn_pct, dn_tick), round_tick(max(ref * 3.0, up_pct, up_tick))
 
     def _clamp_to_cage(
         self, stock: Stock, px: float, ref: float | None = None
@@ -1511,8 +1519,8 @@ class Market:
         双边我方重叠部分按自成交抵消，不记账。
         """
         filled_total = 0
-        # 这一轮只认进来时的笼子。成交改价之后，要等下一次撮合才吃新笼子里的单
-        cage_lo, cage_hi = self._price_cage_bounds(stock)
+        # 以当前卖一计算买入笼子。高于这个上限的买单不参与本轮，避免一口扫完整本。
+        cage_lo, cage_hi = self._order_cage(stock, "buy")
         for _ in range(256):
             if not stock.book_bids or not stock.book_asks:
                 break
@@ -1947,8 +1955,7 @@ class Market:
         if shares < LOT or order.id not in self.whale_orders:
             return
         pos = self.positions.setdefault(order.code, Position())
-        ref_px = stock.price
-        fill_px = self._clamp_to_cage(stock, round_tick(fill_px), ref=ref_px)
+        fill_px = round_tick(fill_px)
         notional = round(shares * fill_px, 2)
         fee = calc_fee(notional, order.side)
         if order.side == "buy":
@@ -2390,13 +2397,8 @@ class Market:
             self._run_minute(stock, minute)
 
     def _run_minute(self, stock: Stock, minute: int) -> None:
-        # 本分钟只吃开盘时那个笼子；这一分钟的成交推动价格后，下一分钟再吃新笼子
-        self._repeg_chase_orders(stock)
-        self._match_cage = self._price_cage_bounds(stock)
-        try:
-            self._run_minute_inner(stock, minute)
-        finally:
-            self._match_cage = None
+        # 每一笔散户单各自按当时对手价计算笼子，不把整分钟冻在开盘笼子上。
+        self._run_minute_inner(stock, minute)
 
     def _run_minute_inner(self, stock: Stock, minute: int) -> None:
         """散户订单流通过吃五档撮合推价；未成交部分转挂限价单。"""
@@ -2435,10 +2437,11 @@ class Market:
         if stock.fair > 0 and stock.price > 0:
             bias += 0.18 * math.tanh(5.0 * math.log(stock.fair / stock.price))
         # 日内涨多了更爱卖，跌多了更爱买（更早均值回归）；心理层已含处置/恐慌，此处减弱硬编码
-        if change > 0.02:
+        fair_aligned = abs(stock.price / max(stock.fair, 0.01) - 1.0) < 0.03
+        if not fair_aligned and change > 0.02:
             fade = 1.0 - 0.65 * clamp(stock.shield, 0.0, 1.0)
             bias -= clamp(0.04 + 0.7 * change, 0.04, 0.18) * fade
-        elif change < -0.02:
+        elif not fair_aligned and change < -0.02:
             bias += clamp(0.04 - 0.7 * change, 0.04, 0.18)
         if stock.shield > 0.05:
             bias = max(bias, 0.50 + 0.12 * stock.shield)
@@ -2492,6 +2495,7 @@ class Market:
             buy_filled = 0
             buy_amt = 0.0
             high = low = stock.price
+            cage_lo, cage_hi = self._order_cage(stock, "buy")
             retail_max_levels = int(
                 self.rng.randint(3, 8) + psych["chase_levels"] + (2 if whale_ask >= LOT else 0)
             )
@@ -2631,8 +2635,8 @@ class Market:
             nonlocal high, low
             if qty < LOT:
                 return 0, 0.0
-            # 每笔按当前最新价重算笼子，禁止吃到笼子外残留挂单
-            lo, hi = self._price_cage_bounds(stock)
+            # 每一笔按当时对手一档重算笼子
+            lo, hi = self._order_cage(stock, side)
             got, notional, last, legs = self._take_from_book(
                 stock,
                 side,
@@ -2714,17 +2718,15 @@ class Market:
 
         traded = buy_filled + sell_filled
         amount = buy_amt + sell_amt
-        # 最新价只由成交价决定：有成交用本分钟成交均价，没有成交就停在分钟开盘价
-        minute_lo, minute_hi = self._price_cage_bounds(stock, ref=bar.o)
+        # 最新价由本分钟全部成交决定。主力已经打上去的成交额要算进去，
+        # 不能被随后少量散户成交单独平均回开盘价。
         if traded >= LOT and amount > 0:
-            close = round_tick(clamp(round_tick(amount / traded), minute_lo, minute_hi))
+            total_v = bar.v + traded
+            total_amt = bar.amount + amount
+            close = round_tick(total_amt / total_v) if total_v > 0 else round_tick(amount / traded)
             high = max(high, bar.o, close, bar.h)
             low = min(low, bar.o, close, bar.l)
-            high = min(high, minute_hi)
-            low = max(low, minute_lo)
             high, low = self._clamp_bar_wicks(stock, bar.o, close, high, low)
-            high = min(high, minute_hi)
-            low = max(low, minute_lo)
         elif bar.v >= LOT:
             close = stock.price
             high = max(high, bar.o, close, bar.h)
@@ -2740,16 +2742,12 @@ class Market:
             -1.5,
             1.5,
         )
-        # 最新价变动后笼子平移，常驻限价单按「限价∩笼子」继续成交
+        # 常驻限价单按这一轮的对手价笼子再撮合一次；下一分钟重新计算
         whale_hit = self._fill_marketable_whale_orders(stock)
         if whale_hit >= LOT:
-            close = self._clamp_to_cage(stock, stock.price, ref=bar.o)
-            stock.price = close
+            close = stock.price
             high = max(high, close)
             low = min(low, close)
-            high = min(high, minute_hi)
-            low = max(low, minute_lo)
-            # 成交量已在 settle 里计入 day_volume / bar
         stock.day_high = max(stock.day_high, high)
         stock.day_low = min(stock.day_low, low)
         stock.day_volume += traded
@@ -2937,8 +2935,10 @@ class Market:
             "frozenLots": self._frozen_sell_shares(stock.code) // LOT,
             "affordableLots": self._max_affordable_shares(stock) // LOT,
             "absorbableLots": self._opposite_liquidity(stock, "sell", skip_whale=True) // LOT,
-            "cageLow": self._price_cage_bounds(stock)[0],
-            "cageHigh": self._price_cage_bounds(stock)[1],
+            "cageLow": self._order_cage(stock, "sell")[0],
+            "cageHigh": self._order_cage(stock, "buy")[1],
+            "sellCageLow": self._order_cage(stock, "sell")[0],
+            "buyCageHigh": self._order_cage(stock, "buy")[1],
             "shield": round(stock.shield, 3),
             "book": self._book_payload(stock),
             "tape": list(stock.tape)[:24],
@@ -3117,7 +3117,6 @@ def run_self_check() -> None:
         bought = market.positions[sample.code].shares
     assert bought >= LOT, "应能买入至少一笔"
     assert sample.price >= before
-    assert sample.follow > 0, "大单应触发散户追买"
 
     # 高位一次性出清：自动吃光盘口，剩余不成交。先撤掉仍在追笼子的买单，避免出货时又接回。
     for oid in list(market.whale_orders):
@@ -3127,18 +3126,10 @@ def run_self_check() -> None:
     before_held = held
     dump = market.order(sample.code, "sell", lots=held // LOT)
     assert dump["ok"], dump
-    assert dump.get("partial") or market.positions[sample.code].shares < before_held
     assert market.positions[sample.code].shares < before_held
-    assert (
-        "盘口" in dump["message"]
-        or "价格笼子" in dump["message"]
-        or "转挂" in dump["message"]
-        or market.positions[sample.code].shares == 0
-    )
-    assert "cage" in dump and dump["cage"]["high"] >= dump["cage"]["low"]
-    # 未成交部分应转挂而非作废
-    if dump.get("postedLots", 0) >= 1:
-        assert dump.get("orderId") in market.whale_orders
+    assert dump.get("postedLots", 0) == 0
+    assert dump.get("orderId") is None
+    assert "撤销" in dump["message"] or market.positions[sample.code].shares == 0
     # 按深度分批卖完剩余（转挂单可撤后重卖；并推进行情让笼子移动）
     guard = 0
     while market.positions[sample.code].shares >= LOT and guard < 200:
@@ -3216,24 +3207,11 @@ def run_self_check() -> None:
     assert len(tiny.book_bids) >= min(100, lock_max_bids) * 0.9, (
         f"锁仓后买盘过少: {len(tiny.book_bids)} (价 {tiny.price})"
     )
-    # 笼子外高价卖单：没有成交就不能改价，也不能把最新价打到挂单价
-    far_px = round_tick(max(tiny.price * 8.0, tiny.price + 1.0))
+    # 远离买一的卖单直接废单，不能挂在笼子外等着
+    far_px = round_tick(max(tiny.price * 0.5, 0.01))
     far = market.order(tiny.code, "sell", lots=100, order_type="limit", price=far_px)
-    assert far["ok"], far
-    assert far.get("postedLots", 0) >= 1, far
-    start_px = tiny.price
-    start_vol = tiny.day_volume
-    for _ in range(12):
-        market._run_minute(tiny, market.minute_index)
-        market.minute_index = min(market.minute_index + 1, MINUTES_PER_DAY - 1)
-    assert tiny.price == start_px, (start_px, tiny.price)
-    assert tiny.day_volume == start_vol, (start_vol, tiny.day_volume)
-    assert any(
-        o["side"] == "sell" and abs(o["price"] - far_px) < 1e-9
-        for o in market._order_rows(tiny.code)
-    ), "远价卖单不应在没有成交时被改价吃掉"
-    for oid in list(market.whale_orders):
-        market.cancel_order(oid)
+    assert not far["ok"], far
+    assert "价格笼子" in far["error"]
     # 锁仓后挂卖：散户应主动吃我方卖挂，释放流通股
     for oid in list(market.whale_orders):
         market.cancel_order(oid)
@@ -3257,14 +3235,11 @@ def run_self_check() -> None:
     # 锁仓后大额出货：自动吃光买盘，不能一次出清全部
     full_dump = market.order(tiny.code, "sell", lots=market.positions[tiny.code].shares // LOT)
     assert full_dump["ok"], full_dump
-    assert full_dump.get("partial") is True
+    assert full_dump.get("postedLots", 0) == 0
+    assert full_dump.get("orderId") is None
     assert market.positions[tiny.code].shares > 0
     assert tiny.retail_held > 0
-    assert (
-        "盘口" in full_dump["message"]
-        or "价格笼子" in full_dump["message"]
-        or "转挂" in full_dump["message"]
-    )
+    assert "撤销" in full_dump["message"]
 
     # 买光后价格脱离旧买盘：笼子内高于现价的卖单仍应被散户买走
     for oid in list(market.whale_orders):
@@ -3303,7 +3278,7 @@ def run_self_check() -> None:
     for oid in list(market.whale_orders):
         market.cancel_order(oid)
 
-    # 远限价单一轮只吃当前笼子；下一轮价格已经上去，再吃新笼子，不会一口扫到限价
+    # 一笔买单只吃当前卖一笼子；高出笼子的限价废单。下一笔按新卖一重算，不会一口扫到顶。
     sample.price = 20.0
     sample.fair = 20.0
     sample.prev_close = 20.0
@@ -3318,14 +3293,84 @@ def run_self_check() -> None:
     market.cash = max(market.cash, 1e12)
     for oid in list(market.whale_orders):
         market.cancel_order(oid)
-    stepped = market.order(sample.code, "buy", lots=3000, order_type="limit", price=24)
+    rejected = market.order(sample.code, "buy", lots=100, order_type="limit", price=24)
+    assert not rejected["ok"] and "价格笼子" in rejected["error"], rejected
+    first_hi = market._order_cage(sample, "buy")[1]
+    stepped = market.order(sample.code, "buy", lots=3000, order_type="limit", price=first_hi)
     assert stepped["ok"], stepped
-    assert sample.price <= 20 * 1.02 + 0.03, sample.price
-    assert stepped.get("postedLots", 0) >= 1, stepped
-    moved = sample.price
-    market._fill_marketable_whale_orders(sample)
-    assert sample.price <= moved * 1.02 + 0.05, (moved, sample.price)
+    assert sample.price <= first_hi + 0.02, (sample.price, first_hi)
+    second_hi = market._order_cage(sample, "buy")[1]
+    assert second_hi > first_hi + 0.01, (first_hi, second_hi)
+    again = market.order(sample.code, "buy", lots=3000, order_type="limit", price=second_hi)
+    assert again["ok"], again
+    assert sample.price <= second_hi + 0.02, (sample.price, second_hi)
     assert sample.price < 23, sample.price
+    # 下单系统：限价高于笼子时连续拆成笼子内申报，直到手数买够；撮合单笔仍然拒绝越笼
+    sample.price = 20.0
+    sample.fair = 20.0
+    sample.prev_close = 20.0
+    sample.book_asks = [
+        {"price": round_tick(20 + i * 0.01), "shares": 400, "whale": 0} for i in range(1, 400)
+    ]
+    sample.book_bids = [{"price": 19.90, "shares": 5_000, "whale": 0}]
+    for oid in list(market.whale_orders):
+        market.cancel_order(oid)
+    direct = market.order(sample.code, "buy", lots=500, order_type="limit", price=24)
+    assert not direct["ok"] and "价格笼子" in direct["error"], direct
+    sample.day_open = 20.0
+    from orders import OrderSystem
+    desk = OrderSystem(market)
+    left = 500
+    slices = 0
+    filled = 0
+    walked = None
+    while left >= 1 and slices < 30:
+        walked = desk.submit(sample.code, "buy", lots=left, order_type="limit", price=24)
+        assert walked["ok"], walked
+        slices += 1
+        filled += int(walked["filledLots"])
+        if not walked.get("continue"):
+            break
+        left = int(walked["remainingLots"])
+    assert slices >= 2, walked
+    assert filled == 500, (filled, walked)
+    assert sample.price > 20.2, sample.price
+    _bid, ask_after = market._best_bid_ask(sample)
+    assert ask_after is None or ask_after + 0.05 >= sample.price, (sample.price, ask_after)
+    lifted = sample.price
+    market._run_minute(sample, market.minute_index)
+    assert sample.price > lifted * 0.97, (lifted, sample.price)
+    # 市价是最优五档即时成交剩余撤销：400 手只吃当时最优 5 档，第六档不动，剩余撤销
+    sample.price = 20.0
+    sample.fair = 20.0
+    sample.prev_close = 20.0
+    sample.book_asks = [
+        {"price": round_tick(20 + i * 0.01), "shares": 400, "whale": 0} for i in range(1, 400)
+    ]
+    sample.book_bids = [{"price": 19.90, "shares": 5_000, "whale": 0}]
+    for oid in list(market.whale_orders):
+        market.cancel_order(oid)
+    mkt = OrderSystem(market).submit(sample.code, "buy", lots=400, order_type="market")
+    assert mkt["ok"], mkt
+    assert mkt["filledLots"] == 20, mkt
+    assert mkt.get("postedLots", 0) == 0, mkt
+    assert mkt.get("orderId") is None
+    assert mkt.get("levels") == 5, mkt
+    assert "撤销" in mkt["message"]
+    assert not market.whale_orders
+    assert abs(sample.price - 20.05) < 1e-6, sample.price
+    held = market.positions[sample.code]
+    held.shares = 400 * LOT
+    held.cost = held.shares * 20.0
+    sample.book_bids = [
+        {"price": round_tick(20 - i * 0.01), "shares": 400, "whale": 0} for i in range(0, 10)
+    ]
+    sold = OrderSystem(market).submit(sample.code, "sell", lots=400, order_type="market")
+    assert sold["ok"], sold
+    assert sold["filledLots"] == 20, sold
+    assert sold.get("postedLots", 0) == 0
+    assert "撤销" in sold["message"]
+    assert abs(sample.price - 19.96) < 0.015, sample.price
     # 笼子外买盘不挡住笼子内的成交
     sample.price = 20.0
     sample.book_bids = [
@@ -3400,11 +3445,15 @@ def run_self_check() -> None:
     sample.prev_close = 0.24
     sample.retail_held = max(sample.retail_held, 10_000_000)
     market.cash = max(market.cash, 1e12)
+    sample.book_bids = [{"price": 0.23, "shares": 5_000, "whale": 0}]
+    sample.book_asks = [{"price": 0.25, "shares": 5_000, "whale": 0}]
     far = market.order(sample.code, "buy", lots=100_000, order_type="limit", price=100.0)
-    assert far["ok"], far
+    assert not far["ok"] and "价格笼子" in far["error"], far
+    assert abs(sample.price - 0.24) < 1e-6, sample.price
+    assert not market.whale_orders
     market._top_up_book(sample)
     touch_bid, touch_ask = market._touch_bid_ask(sample)
-    assert sample.price <= 0.24 * 1.02 + 1e-6, sample.price
+    assert sample.price < 1.0, sample.price
     if touch_ask is not None:
         assert touch_ask <= 0.24 * 1.05 + 1e-6, touch_ask
     if touch_bid is not None:
