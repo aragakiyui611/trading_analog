@@ -28,6 +28,8 @@ FIVE_LEVELS = 5
 # 连续竞价价格笼子：相对最新价 ±2%，只约束成交，不约束限价申报
 PRICE_CAGE = 0.02
 SHIELD_DECAY = 0.84
+# 相对默认盘口。越低，主动单越容易打穿近端，价格走得越远。
+LIQUIDITY_LEVELS = (0.25, 0.5, 1.0, 2.0, 4.0)
 
 STOCK_SPECS = (
     # code, name, sector, price, daily_vol, daily_turnover, retail_accounts, total_shares
@@ -85,6 +87,10 @@ class Position:
     shares: int = 0
     cost: float = 0.0
     realized: float = 0.0
+    cycle_cost: float = 0.0  # 本次建仓累计买入成本（含费用）
+    cycle_realized: float = 0.0  # 本次建仓以来已实现盈亏
+    cycle_opened: str = ""  # 本次建仓的第一笔买入时间
+    cycle_bought: int = 0  # 本次建仓累计买入股数
 
 
 @dataclass
@@ -117,13 +123,20 @@ class Stock:
     momentum: float = 0.0
     follow: float = 0.0
     shield: float = 0.0  # 主力买入后的短期护盘，抑制立刻砸盘
-    # 散户心理状态（0~1，平滑更新）
+    # 5 分钟心理：跟最近几分钟的涨跌，来得快、退得也快
     fear: float = 0.0  # 恐惧：偏卖、挂单远离、撤买单
     greed: float = 0.0  # 贪婪：偏买、惜售
     fomo: float = 0.0  # 踏空焦虑：追高吃单
     panic: float = 0.0  # 恐慌：砸盘式主动卖
     disposition: float = 0.0  # 处置效应：>0 逢高落袋，<0 套牢惜售/抄底
     psych_label: str = "观望"
+    # 日线心理：跟今天相对昨收、今开和日内高低点，半天内才转向
+    day_fear: float = 0.0
+    day_greed: float = 0.0
+    day_fomo: float = 0.0
+    day_panic: float = 0.0
+    day_disposition: float = 0.0
+    day_psych_label: str = "观望"
     day_open: float = 0.0
     day_high: float = 0.0
     day_low: float = 0.0
@@ -162,12 +175,16 @@ class Market:
         self.minute_index = 0
         self._opened = False
         self.live = False
+        self.liquidity = 1.0
         self.cash = INITIAL_CASH
         self.positions: dict[str, Position] = {}
         self.whale_orders: dict[int, WhaleOrder] = {}
         self._order_seq = 1
         self._match_cage: tuple[float, float] | None = None
+        # 主力买入成交后，这只股票的散户卖单不得再铺到该成交价下面，直到卖盘把价格打下去
+        self._lift_floor: dict[str, float] = {}
         self.trades: deque = deque()
+        self.cycles: deque = deque()  # 每次从建仓到清仓的获利
         self.equity_curve: list[tuple[str, float]] = []
         self.day_open_equity = INITIAL_CASH
         self.stocks = [
@@ -251,12 +268,54 @@ class Market:
         with self.lock:
             return self._cancel_order(int(order_id))
 
+    def set_liquidity(self, level: float) -> dict:
+        with self.lock:
+            matched = self._match_liquidity(level)
+            if matched is None:
+                return {"ok": False, "error": "流动性只能是稀薄、偏少、标准、充裕、极厚"}
+            self.liquidity = matched
+            for stock in self.stocks:
+                self._seed_order_book(stock)
+            label = {0.25: "稀薄", 0.5: "偏少", 1.0: "标准", 2.0: "充裕", 4.0: "极厚"}[matched]
+            if matched < 1:
+                hint = "盘口变薄，同样的成交把价格推得更远"
+            elif matched > 1:
+                hint = "盘口变厚，同样的成交更难推动价格"
+            else:
+                hint = "盘口恢复默认厚度"
+            return {
+                "ok": True,
+                "liquidity": matched,
+                "message": f"流动性已调为{label}。{hint}",
+            }
+
+    @staticmethod
+    def _match_liquidity(level: float) -> float | None:
+        try:
+            number = float(level)
+        except (TypeError, ValueError):
+            return None
+        for choice in LIQUIDITY_LEVELS:
+            if abs(number - choice) < 1e-6:
+                return choice
+        return None
+
+    def _depth_turnover(self, stock: Stock) -> float:
+        """盘口深度和冲击所用的成交额。主动单基准量不乘这个系数。"""
+        return stock.daily_turnover * self.liquidity
+
+    def _level_stride(self) -> int:
+        """档距（最小价位个数）。流动性越低，相邻档离得越开，吃同样档数价格走得越远。"""
+        return max(1, int(round(1.0 / self.liquidity)))
+
     def reset_account(self) -> dict:
         with self.lock:
             self.cash = INITIAL_CASH
             self.positions.clear()
             self.whale_orders.clear()
             self.trades.clear()
+            self.cycles.clear()
+            self._lift_floor.clear()
             self.day_open_equity = INITIAL_CASH
             self.equity_curve = [(self.date_str, INITIAL_CASH)]
             for stock in self.stocks:
@@ -280,6 +339,95 @@ class Market:
 
     def _free_sell_shares(self, code: str, pos: Position) -> int:
         return max(0, pos.shares - self._frozen_sell_shares(code))
+
+    def _credit_buy(self, pos: Position, shares: int, cost: float) -> None:
+        """买入计入持仓。空仓重新买入时，本次建仓账本从零开始。"""
+        shares = int(shares)
+        if shares <= 0:
+            return
+        if pos.shares <= 0:
+            pos.shares = 0
+            pos.cost = 0.0
+            pos.cycle_cost = 0.0
+            pos.cycle_realized = 0.0
+            pos.cycle_opened = self._clock_text()
+            pos.cycle_bought = 0
+        elif pos.cycle_cost <= 0 and pos.cost > 0:
+            pos.cycle_cost = round(pos.cost, 2)
+            if not pos.cycle_opened:
+                pos.cycle_opened = self._clock_text()
+        pos.shares += shares
+        pos.cycle_bought += shares
+        pos.cost = round(pos.cost + cost, 2)
+        pos.cycle_cost = round(pos.cycle_cost + cost, 2)
+
+    def _credit_sell(self, pos: Position, shares: int, proceeds: float, stock: Stock | None = None) -> None:
+        """卖出减仓。清仓时把这一轮建仓到清仓的获利记下来，然后账本清零。"""
+        shares = int(shares)
+        if shares <= 0 or pos.shares <= 0:
+            return
+        if shares > pos.shares:
+            shares = pos.shares
+        if pos.cycle_cost <= 0 and pos.cost > 0:
+            pos.cycle_cost = round(pos.cost, 2)
+        avg = pos.cost / pos.shares
+        gain = round(proceeds - avg * shares, 2)
+        pos.realized = round(pos.realized + gain, 2)
+        pos.cycle_realized = round(pos.cycle_realized + gain, 2)
+        pos.cost = round(max(0.0, pos.cost - avg * shares), 2)
+        pos.shares -= shares
+        if pos.shares <= 0:
+            self._archive_cycle(stock, pos)
+            pos.shares = 0
+            pos.cost = 0.0
+            pos.cycle_cost = 0.0
+            pos.cycle_realized = 0.0
+            pos.cycle_opened = ""
+            pos.cycle_bought = 0
+
+    def _archive_cycle(self, stock: Stock | None, pos: Position) -> None:
+        cost = round(pos.cycle_cost, 2)
+        pnl = round(pos.cycle_realized, 2)
+        if cost <= 0 and pos.cycle_bought < LOT:
+            return
+        self.cycles.appendleft(
+            {
+                "openTime": pos.cycle_opened or self._clock_text(),
+                "closeTime": self._clock_text(),
+                "code": stock.code if stock is not None else "",
+                "name": stock.name if stock is not None else "",
+                "lots": pos.cycle_bought // LOT,
+                "cost": cost,
+                "pnl": pnl,
+                "pnlPct": round(pnl / cost * 100, 2) if cost > 0 else 0.0,
+            }
+        )
+
+    def _discard_retail_asks_below(self, stock: Stock, floor: float) -> None:
+        """现价下面的散户卖单是过期报价。留着会被买单吃掉，K线就向下插针。"""
+        kept = []
+        for level in stock.book_asks:
+            px = float(level["price"])
+            whale = (int(level.get("whale", 0)) // LOT) * LOT
+            if px + 1e-9 >= floor:
+                kept.append(level)
+            elif whale >= LOT:
+                kept.append({"price": round_tick(px), "shares": whale, "whale": whale})
+        stock.book_asks = kept
+
+    def _note_buy_print(self, stock: Stock, price: float) -> None:
+        prev = self._lift_floor.get(stock.code, 0.0)
+        self._lift_floor[stock.code] = max(prev, float(price))
+
+    def _note_sell_print(self, stock: Stock, price: float) -> None:
+        floor = self._lift_floor.get(stock.code)
+        if floor is not None and price < floor:
+            self._lift_floor[stock.code] = float(price)
+
+    def _protect_lifted_asks(self, stock: Stock) -> None:
+        floor = self._lift_floor.get(stock.code)
+        if floor:
+            self._discard_retail_asks_below(stock, max(floor, stock.price))
 
     def _five_level_slice(self, stock: Stock, side: str) -> list:
         book = stock.book_asks if side == "buy" else stock.book_bids
@@ -384,6 +532,8 @@ class Market:
 
         # 先让已挂的我方限价按价格优先成交，再看剩余的对手五档
         self._fill_marketable_whale_orders(stock)
+        if side == "buy":
+            self._discard_retail_asks_below(stock, stock.price)
         levels = self._five_level_slice(stock, side)
         if not levels:
             return {"ok": False, "error": "对手方无申报，最优五档即时成交剩余撤销"}
@@ -432,7 +582,7 @@ class Market:
             stock,
             side,
             planned,
-            min_price=None if side == "buy" else bound,
+            min_price=old_price if side == "buy" else bound,
             max_price=bound if side == "buy" else None,
             skip_whale=True,
         )
@@ -451,25 +601,19 @@ class Market:
             if cost > self.cash + 1e-6:
                 return {"ok": False, "error": "资金不足"}
             self.cash = round(self.cash - cost, 2)
-            pos.shares += filled_total
-            pos.cost = round(pos.cost + cost, 2)
+            self._credit_buy(pos, filled_total, cost)
             stock.retail_held -= filled_total
         else:
-            avg = pos.cost / pos.shares
             proceeds = round(total_notional - fee, 2)
-            gain = round(proceeds - avg * filled_total, 2)
-            pos.realized = round(pos.realized + gain, 2)
-            pos.cost = round(pos.cost - avg * filled_total, 2)
-            pos.shares -= filled_total
-            if pos.shares == 0:
-                pos.cost = 0.0
+            self._credit_sell(pos, filled_total, proceeds, stock)
             self.cash = round(self.cash + proceeds, 2)
             stock.retail_held += filled_total
 
         bar = self._ensure_bar(stock, self.minute_index)
         stock.price = new_price
-        stock.day_high = max(stock.day_high, fill, new_price)
-        stock.day_low = min(stock.day_low, fill, new_price)
+        stock.day_high = max(stock.day_high, new_price, old_price)
+        if side != "buy":
+            stock.day_low = min(stock.day_low, fill, new_price)
         stock.day_volume += filled_total
         stock.day_amount += total_notional
         stock.sentiment = clamp(
@@ -484,19 +628,30 @@ class Market:
             stock.fair = max(stock.fair, new_price * 0.995)
             lift = min(
                 1.15,
-                0.25 + 0.55 * min(1.0, total_notional / max(stock.daily_turnover, 1.0) * 8.0),
+                0.25 + 0.55 * min(1.0, total_notional / max(self._depth_turnover(stock), 1.0) * 8.0),
             )
             stock.shield = clamp(stock.shield + lift, 0.0, 1.35)
         else:
             stock.shield = clamp(stock.shield - 0.35, 0.0, 1.35)
         follow_note = self._apply_whale_follow(stock, sign, total_notional)
 
-        bar.h = round_tick(max(bar.h, fill, new_price, old_price))
-        bar.l = round_tick(min(bar.l, fill, new_price, old_price))
-        bar.h, bar.l = self._clamp_bar_wicks(stock, bar.o, new_price, bar.h, bar.l)
-        bar.h = max(bar.h, fill, new_price)
-        bar.l = min(bar.l, fill, new_price)
+        if side == "buy":
+            bar.h = round_tick(max(bar.h, new_price, old_price))
+            bar.l = round_tick(min(bar.l, old_price))
+        else:
+            bar.h = round_tick(max(bar.h, fill, new_price, old_price))
+            bar.l = round_tick(min(bar.l, fill, new_price, old_price))
+            bar.h, bar.l = self._clamp_bar_wicks(stock, bar.o, new_price, bar.h, bar.l)
+            bar.h = max(bar.h, fill, new_price)
+            bar.l = min(bar.l, fill, new_price)
+        if side == "buy" and new_price + 1e-9 < old_price:
+            new_price = old_price
+            stock.price = new_price
         bar.c = new_price
+        if side == "buy":
+            self._note_buy_print(stock, new_price)
+        else:
+            self._note_sell_print(stock, new_price)
         bar.v += filled_total
         bar.amount += total_notional
 
@@ -616,6 +771,9 @@ class Market:
         limit_px = round_tick(float(price))
         if limit_px <= 0:
             return {"ok": False, "error": "申报价格无效"}
+        # 现价下面的旧卖单不能当卖一，否则买入笼子被拽低，买单会把价格打下去
+        if side == "buy":
+            self._discard_retail_asks_below(stock, stock.price)
         # 限价申报受价格笼子约束：买入不得高于卖一笼子，卖出不得低于买一笼子。无涨跌停。
         cage_lo, cage_hi = self._order_cage(stock, side)
         if side == "buy" and limit_px > cage_hi + 1e-9:
@@ -665,6 +823,8 @@ class Market:
         immediate = 0
         imm_notional = 0.0
         self._fill_marketable_whale_orders(stock)
+        if side == "buy":
+            self._discard_retail_asks_below(stock, old_price)
         cage_lo, cage_hi = self._order_cage(stock, side)
         self._match_cage = (cage_lo, cage_hi)
         try:
@@ -673,7 +833,7 @@ class Market:
                 stock,
                 side,
                 shares,
-                min_price=max(limit_px, cage_lo) if side == "sell" else cage_lo,
+                min_price=max(limit_px, cage_lo) if side == "sell" else max(cage_lo, old_price),
                 max_price=min(limit_px, cage_hi) if side == "buy" else cage_hi,
                 skip_whale=True,
             )
@@ -974,20 +1134,13 @@ class Market:
             if cost > self.cash + 1e-6:
                 return {"ok": False, "error": "资金不足"}
             self.cash = round(self.cash - cost, 2)
-            pos.shares += shares
-            pos.cost = round(pos.cost + cost, 2)
+            self._credit_buy(pos, shares, cost)
             stock.retail_held -= shares
         else:
             if shares > pos.shares:
                 return {"ok": False, "error": "持仓不足"}
-            avg = pos.cost / pos.shares
             proceeds = round(total_notional - fee, 2)
-            gain = round(proceeds - avg * shares, 2)
-            pos.realized = round(pos.realized + gain, 2)
-            pos.cost = round(pos.cost - avg * shares, 2)
-            pos.shares -= shares
-            if pos.shares == 0:
-                pos.cost = 0.0
+            self._credit_sell(pos, shares, proceeds, stock)
             self.cash = round(self.cash + proceeds, 2)
             stock.retail_held += shares
 
@@ -996,8 +1149,9 @@ class Market:
         sign = 1.0 if side == "buy" else -1.0
         bar = self._ensure_bar(stock, self.minute_index)
         stock.price = new_price
-        stock.day_high = max(stock.day_high, fill, new_price)
-        stock.day_low = min(stock.day_low, fill, new_price)
+        stock.day_high = max(stock.day_high, new_price, old_price)
+        if side != "buy":
+            stock.day_low = min(stock.day_low, fill, new_price)
         stock.day_volume += shares
         stock.day_amount += total_notional
         stock.sentiment = clamp(stock.sentiment + sign * 0.05, -1.0, 1.0)
@@ -1005,12 +1159,23 @@ class Market:
         if side == "buy":
             stock.fair = max(stock.fair, new_price * 0.995)
             stock.shield = clamp(stock.shield + 0.12, 0.0, 1.35)
-        bar.h = round_tick(max(bar.h, fill, new_price, old_price))
-        bar.l = round_tick(min(bar.l, fill, new_price, old_price))
-        bar.h, bar.l = self._clamp_bar_wicks(stock, bar.o, new_price, bar.h, bar.l)
-        bar.h = max(bar.h, fill, new_price)
-        bar.l = min(bar.l, fill, new_price)
+        if side == "buy":
+            bar.h = round_tick(max(bar.h, new_price, old_price))
+            bar.l = round_tick(min(bar.l, old_price))
+        else:
+            bar.h = round_tick(max(bar.h, fill, new_price, old_price))
+            bar.l = round_tick(min(bar.l, fill, new_price, old_price))
+            bar.h, bar.l = self._clamp_bar_wicks(stock, bar.o, new_price, bar.h, bar.l)
+            bar.h = max(bar.h, fill, new_price)
+            bar.l = min(bar.l, fill, new_price)
+        if side == "buy" and new_price + 1e-9 < old_price:
+            new_price = old_price
+            stock.price = new_price
         bar.c = new_price
+        if side == "buy":
+            self._note_buy_print(stock, new_price)
+        else:
+            self._note_sell_print(stock, new_price)
         bar.v += shares
         bar.amount += total_notional
         now = self._clock_text()
@@ -1055,7 +1220,7 @@ class Market:
         while lo <= hi:
             mid = (lo + hi) // 2
             shares = mid * LOT
-            impact = price_impact(shares * stock.price, stock.daily_turnover)
+            impact = price_impact(shares * stock.price, self._depth_turnover(stock))
             fill = round_tick(stock.price * math.exp(impact * 0.70))
             fee = calc_fee(fill * shares, "buy")
             if fill * shares + fee <= self.cash + 1e-6:
@@ -1067,9 +1232,9 @@ class Market:
 
     def _apply_whale_follow(self, stock: Stock, sign: float, notional: float) -> str:
         """大单触发散户跟风：后续分钟内买卖偏置与成交量放大。"""
-        frac = notional / max(stock.daily_turnover, 1.0)
+        frac = notional / max(self._depth_turnover(stock), 1.0)
         # 低价股+价格笼子下单笔名义可能偏小：用分钟量能占比、手数兜底
-        minute_notional = max(stock.daily_turnover / MINUTES_PER_DAY, 1.0)
+        minute_notional = max(self._depth_turnover(stock) / MINUTES_PER_DAY, 1.0)
         minute_frac = notional / minute_notional
         lots = max(1, int(notional / max(stock.price, 0.01) / LOT))
         if frac < FOLLOW_TRIGGER_FRAC and minute_frac < 0.45 and lots < 3000:
@@ -1086,11 +1251,15 @@ class Market:
             stock.fomo = clamp(stock.fomo + 0.18 * intensity, 0.0, 1.0)
             stock.greed = clamp(stock.greed + 0.12 * intensity, 0.0, 1.0)
             stock.fear *= 0.85
+            stock.day_fomo = clamp(stock.day_fomo + 0.07 * intensity, 0.0, 1.0)
+            stock.day_greed = clamp(stock.day_greed + 0.05 * intensity, 0.0, 1.0)
         else:
             stock.panic = clamp(stock.panic + 0.20 * intensity, 0.0, 1.0)
             stock.fear = clamp(stock.fear + 0.14 * intensity, 0.0, 1.0)
             stock.fomo *= 0.75
             stock.greed *= 0.8
+            stock.day_panic = clamp(stock.day_panic + 0.08 * intensity, 0.0, 1.0)
+            stock.day_fear = clamp(stock.day_fear + 0.05 * intensity, 0.0, 1.0)
         direction = "追买" if sign > 0 else "跟卖"
         return f"散户{direction}启动（强度 {abs(stock.follow):.2f}）"
 
@@ -1101,108 +1270,233 @@ class Market:
         stock.panic = 0.0
         stock.disposition = 0.0
         stock.psych_label = "观望"
+        stock.day_fear = 0.0
+        stock.day_greed = 0.0
+        stock.day_fomo = 0.0
+        stock.day_panic = 0.0
+        stock.day_disposition = 0.0
+        stock.day_psych_label = "观望"
+
+    def _lookback_range(self, stock: Stock, bars_back: int) -> tuple[float, float, float]:
+        """最近若干分钟的锚定价、最高、最低。开盘不足这个长度时锚到今开。"""
+        px = max(stock.price, 0.01)
+        hi = px
+        lo = px
+        target = self.minute_index - max(1, int(bars_back))
+        anchor = None
+        for bar in reversed(stock.minute_bars):
+            if bar.date != self.date_str:
+                break
+            if bar.minute > self.minute_index:
+                continue
+            hi = max(hi, float(bar.h))
+            lo = min(lo, float(bar.l))
+            if bar.minute <= target:
+                anchor = float(bar.c)
+                break
+        if anchor is None or anchor <= 0:
+            anchor = stock.day_open or stock.prev_close or px
+        return max(float(anchor), 0.01), max(hi, 0.01), max(lo, 0.01)
+
+    def _psych_targets(
+        self,
+        change: float,
+        from_high: float,
+        extra_up: float,
+        mom: float,
+        follow: float,
+        stretch: float,
+        *,
+        fear_k: float,
+        greed_k: float,
+        near: float,
+        panic_gap: float,
+        panic_k: float,
+    ) -> tuple[float, float, float, float, float]:
+        fear_t = clamp(-change * fear_k - mom * 0.30 + max(0.0, -extra_up) * (fear_k * 0.45), 0.0, 1.0)
+        greed_t = clamp(change * greed_k + max(0.0, mom) * 0.25 + max(0.0, stretch) * 1.2, 0.0, 1.0)
+        # 没有动量或跟风时不给基础追涨，否则一开盘贴着高点，全天都有买盘
+        near_high = clamp(1.0 + from_high / max(near, 1e-4), 0.0, 1.0)
+        fomo_t = clamp(near_high * (0.55 * max(0.0, mom) + 0.35 * max(0.0, follow)), 0.0, 1.0)
+        if change < near * 0.8:
+            fomo_t *= 0.45
+        panic_t = clamp((-from_high - panic_gap) * panic_k + max(0.0, -mom) * 0.40, 0.0, 1.0)
+        if follow < -0.25:
+            panic_t = clamp(panic_t + 0.2 * abs(follow), 0.0, 1.0)
+        disp_t = clamp(change * (greed_k * 0.9) + extra_up * (greed_k * 0.45), -1.0, 1.0)
+        return fear_t, greed_t, fomo_t, panic_t, disp_t
+
+    def _smooth_psych(
+        self,
+        fear: float,
+        greed: float,
+        fomo: float,
+        panic: float,
+        disposition: float,
+        targets: tuple[float, float, float, float, float],
+        alpha: float,
+        noise: float,
+    ) -> tuple[float, float, float, float, float]:
+        fear_t, greed_t, fomo_t, panic_t, disp_t = targets
+        fear = clamp((1 - alpha) * fear + alpha * fear_t + self.rng.gauss(0.0, noise), 0.0, 1.0)
+        greed = clamp((1 - alpha) * greed + alpha * greed_t + self.rng.gauss(0.0, noise), 0.0, 1.0)
+        fomo = clamp((1 - alpha) * fomo + alpha * fomo_t + self.rng.gauss(0.0, noise), 0.0, 1.0)
+        panic = clamp((1 - alpha) * panic + alpha * panic_t + self.rng.gauss(0.0, noise * 0.8), 0.0, 1.0)
+        disposition = clamp(
+            (1 - alpha) * disposition + alpha * disp_t + self.rng.gauss(0.0, noise * 1.2),
+            -1.0,
+            1.0,
+        )
+        if panic > 0.45:
+            greed *= 0.55
+            fomo *= 0.4
+        if fomo > 0.55:
+            fear *= 0.65
+        return fear, greed, fomo, panic, disposition
+
+    def _psych_label(self, fear: float, greed: float, fomo: float, panic: float, disposition: float, follow: float = 0.0) -> str:
+        """按最强的一项分成观望、轻度、中度、强烈。"""
+        scores = (
+            ("恐慌砸盘", panic),
+            ("追涨FOMO", fomo),
+            ("贪婪惜售", greed),
+            ("恐惧避险", fear),
+            ("落袋为安", max(0.0, disposition)),
+            ("套牢抄底", max(0.0, -disposition)),
+        )
+        name, best = "观望", 0.0
+        for item, score in scores:
+            if score > best:
+                name, best = item, score
+        if abs(follow) > 0.35 and best < 0.55:
+            name = "跟风羊群" if follow > 0 else "跟风出逃"
+            best = max(best, min(1.0, abs(follow) * 0.85))
+        if name == "观望" or best < 0.20:
+            return "观望"
+        if best < 0.40:
+            grade = "轻度"
+        elif best < 0.65:
+            grade = "中度"
+        else:
+            grade = "强烈"
+        return f"{grade}{name}"
+
+    def _psych_mood(self, fear: float, greed: float, fomo: float, panic: float, disposition: float) -> float:
+        """这一级的多空倾向，-1 偏空，+1 偏多。和文字标签用同一组分数。"""
+        return clamp(
+            0.90 * greed
+            + 1.10 * fomo
+            - 1.00 * fear
+            - 1.15 * panic
+            - 0.70 * max(0.0, disposition)
+            + 0.55 * max(0.0, -disposition),
+            -1.0,
+            1.0,
+        )
 
     def _update_retail_psych(self, stock: Stock) -> dict:
-        """更新散户心理，并返回对撮合/挂单的即时修正系数。"""
+        """同时更新 5 分钟和日线心理。短线决定追打，日线决定全天偏向。"""
         px = max(stock.price, 0.01)
         prev = max(stock.prev_close, 0.01)
-        opened = max(stock.day_open, px)
+        opened = max(stock.day_open, 0.01)
         day_hi = max(stock.day_high, px)
         day_lo = min(stock.day_low, px)
         change = px / prev - 1.0
         from_open = px / opened - 1.0
         from_high = px / day_hi - 1.0
-        from_low = px / day_lo - 1.0 if day_lo > 0 else 0.0
         stretch = self._valuation_stretch(stock)
         mom = stock.momentum
         follow = stock.follow
 
-        # 目标心理强度
-        fear_t = clamp(-change * 7.0 - mom * 0.35 + max(0.0, -from_open) * 4.0, 0.0, 1.0)
-        greed_t = clamp(change * 5.5 + max(0.0, mom) * 0.28 + max(0.0, stretch) * 1.8, 0.0, 1.0)
-        # 靠近日内高点且仍在涨 → 踏空追涨
-        near_high = clamp(1.0 + from_high / 0.012, 0.0, 1.0)  # 距高点 1.2% 内升高
-        fomo_t = clamp(near_high * (0.35 + 0.55 * max(0.0, mom) + 0.35 * max(0.0, follow)), 0.0, 1.0)
-        if change < 0.01:
-            fomo_t *= 0.45
-        # 从高点回撤加速 → 恐慌
-        panic_t = clamp((-from_high - 0.015) * 14.0 + max(0.0, -mom) * 0.45, 0.0, 1.0)
-        if follow < -0.25:
-            panic_t = clamp(panic_t + 0.2 * abs(follow), 0.0, 1.0)
-        # 处置效应：上涨想落袋为正；下跌套牢惜售为负（也带来抄底买盘）
-        disp_t = clamp(change * 6.0 + from_open * 3.0, -1.0, 1.0)
-
-        # 主力护盘抑制恐慌，助长贪婪/FOMO 的犹豫
+        ref5, hi5, _lo5 = self._lookback_range(stock, 5)
+        chg5 = px / ref5 - 1.0
+        from_high5 = px / hi5 - 1.0
+        m5_targets = self._psych_targets(
+            chg5,
+            from_high5,
+            chg5,
+            mom,
+            follow,
+            0.0,
+            fear_k=26.0,
+            greed_k=22.0,
+            near=0.004,
+            panic_gap=0.004,
+            panic_k=36.0,
+        )
+        day_targets = self._psych_targets(
+            change,
+            from_high,
+            from_open,
+            mom * 0.6,
+            follow * 0.35,
+            stretch,
+            fear_k=7.0,
+            greed_k=5.5,
+            near=0.012,
+            panic_gap=0.015,
+            panic_k=14.0,
+        )
         if stock.shield > 0.05:
-            panic_t *= max(0.25, 1.0 - 0.55 * stock.shield)
-            fear_t *= max(0.4, 1.0 - 0.35 * stock.shield)
-            greed_t = clamp(greed_t + 0.08 * stock.shield, 0.0, 1.0)
+            day_targets = (
+                day_targets[0] * max(0.4, 1.0 - 0.35 * stock.shield),
+                clamp(day_targets[1] + 0.08 * stock.shield, 0.0, 1.0),
+                day_targets[2],
+                day_targets[3] * max(0.25, 1.0 - 0.55 * stock.shield),
+                day_targets[4],
+            )
+            m5_targets = (
+                m5_targets[0] * max(0.55, 1.0 - 0.25 * stock.shield),
+                m5_targets[1],
+                m5_targets[2],
+                m5_targets[3] * max(0.35, 1.0 - 0.45 * stock.shield),
+                m5_targets[4],
+            )
 
-        # 平滑 + 噪声，避免整分钟整齐切换
-        noise = lambda: self.rng.gauss(0.0, 0.03)
-        alpha = 0.11
-        stock.fear = clamp((1 - alpha) * stock.fear + alpha * fear_t + noise(), 0.0, 1.0)
-        stock.greed = clamp((1 - alpha) * stock.greed + alpha * greed_t + noise(), 0.0, 1.0)
-        stock.fomo = clamp((1 - alpha) * stock.fomo + alpha * fomo_t + noise(), 0.0, 1.0)
-        stock.panic = clamp((1 - alpha) * stock.panic + alpha * panic_t + noise(), 0.0, 1.0)
-        stock.disposition = clamp(
-            (1 - alpha) * stock.disposition + alpha * disp_t + self.rng.gauss(0.0, 0.04),
-            -1.0,
-            1.0,
+        stock.fear, stock.greed, stock.fomo, stock.panic, stock.disposition = self._smooth_psych(
+            stock.fear, stock.greed, stock.fomo, stock.panic, stock.disposition,
+            m5_targets, 0.45, 0.02,
+        )
+        stock.day_fear, stock.day_greed, stock.day_fomo, stock.day_panic, stock.day_disposition = self._smooth_psych(
+            stock.day_fear, stock.day_greed, stock.day_fomo, stock.day_panic, stock.day_disposition,
+            day_targets, 0.07, 0.012,
+        )
+        stock.psych_label = self._psych_label(
+            stock.fear, stock.greed, stock.fomo, stock.panic, stock.disposition, follow
+        )
+        stock.day_psych_label = self._psych_label(
+            stock.day_fear, stock.day_greed, stock.day_fomo, stock.day_panic, stock.day_disposition
         )
 
-        # 互斥衰减：恐慌压过贪婪/FOMO
-        if stock.panic > 0.45:
-            stock.greed *= 0.55
-            stock.fomo *= 0.4
-        if stock.fomo > 0.55:
-            stock.fear *= 0.65
-
-        modes = [
-            ("恐慌砸盘", stock.panic, 0.42),
-            ("追涨FOMO", stock.fomo, 0.40),
-            ("贪婪惜售", stock.greed, 0.38),
-            ("恐惧避险", stock.fear, 0.36),
-            ("落袋为安", max(0.0, stock.disposition), 0.45),
-            ("套牢抄底", max(0.0, -stock.disposition), 0.45),
-        ]
-        label = "观望"
-        best = 0.0
-        for name, score, thr in modes:
-            if score >= thr and score > best:
-                best = score
-                label = name
-        if abs(follow) > 0.35 and best < 0.55:
-            label = "跟风羊群" if follow > 0 else "跟风出逃"
-        stock.psych_label = label
-
-        # 对交易行为的修正
+        # 撮合用两级合成：5 分钟占冲动，日线占全天方向，幅度仍接近原来的单层心理
+        fear = 0.62 * stock.fear + 0.38 * stock.day_fear
+        greed = 0.62 * stock.greed + 0.38 * stock.day_greed
+        fomo = 0.70 * stock.fomo + 0.30 * stock.day_fomo
+        panic = 0.70 * stock.panic + 0.30 * stock.day_panic
+        disposition = 0.45 * stock.disposition + 0.55 * stock.day_disposition
         bias_adj = (
-            0.14 * stock.greed
-            + 0.20 * stock.fomo
-            - 0.16 * stock.fear
-            - 0.26 * stock.panic
-            - 0.10 * max(0.0, stock.disposition)  # 落袋 → 更爱卖
-            + 0.08 * max(0.0, -stock.disposition)  # 套牢/抄底 → 更爱买
+            0.14 * greed
+            + 0.20 * fomo
+            - 0.16 * fear
+            - 0.26 * panic
+            - 0.10 * max(0.0, disposition)
+            + 0.08 * max(0.0, -disposition)
             + self.rng.gauss(0.0, 0.015)
         )
         aggress_adj = (
-            0.22 * stock.fomo
-            + 0.28 * stock.panic
+            0.22 * fomo
+            + 0.28 * panic
             + 0.08 * abs(follow)
-            - 0.06 * stock.fear
+            - 0.06 * fear
             + self.rng.gauss(0.0, 0.02)
         )
-        # 挂单远近：FOMO/恐慌更贴市；恐惧更远离
-        join_tight = clamp(0.35 + 0.45 * stock.fomo + 0.25 * stock.panic - 0.30 * stock.fear, 0.05, 0.95)
-        # 撤单：恐慌猛撤买单；贪婪/FOMO 少撤买单、多撤卖单
-        bid_keep = clamp(0.70 - 0.28 * stock.panic - 0.12 * stock.fear + 0.10 * stock.fomo, 0.35, 0.92)
-        ask_keep = clamp(0.70 - 0.18 * stock.fomo - 0.10 * stock.greed + 0.12 * stock.panic, 0.35, 0.92)
-        # 扫档意愿
-        chase_levels = int(round(1.2 * stock.fomo + 1.6 * stock.panic + self.rng.uniform(0, 1.2)))
-        chase_ticks = float(round(1.0 * stock.fomo + 1.4 * stock.panic + self.rng.uniform(0, 1.0)))
-        size_noise = 0.18 + 0.22 * max(stock.panic, stock.fomo, stock.fear)
-        skip_prob = clamp(0.04 + 0.10 * stock.fear + 0.06 * stock.panic, 0.02, 0.22)
+        join_tight = clamp(0.35 + 0.45 * fomo + 0.25 * panic - 0.30 * fear, 0.05, 0.95)
+        bid_keep = clamp(0.70 - 0.28 * panic - 0.12 * fear + 0.10 * fomo, 0.35, 0.92)
+        ask_keep = clamp(0.70 - 0.18 * fomo - 0.10 * greed + 0.12 * panic, 0.35, 0.92)
+        chase_levels = int(round(1.2 * fomo + 1.6 * panic + self.rng.uniform(0, 1.2)))
+        chase_ticks = float(round(1.0 * fomo + 1.4 * panic + self.rng.uniform(0, 1.0)))
+        size_noise = 0.18 + 0.22 * max(panic, fomo, fear)
+        skip_prob = clamp(0.04 + 0.10 * fear + 0.06 * panic, 0.02, 0.22)
         return {
             "bias_adj": bias_adj,
             "aggress_adj": aggress_adj,
@@ -1213,7 +1507,7 @@ class Market:
             "chase_ticks": chase_ticks,
             "size_noise": size_noise,
             "skip_prob": skip_prob,
-            "label": label,
+            "label": stock.psych_label,
         }
 
     def _valuation_stretch(self, stock: Stock) -> float:
@@ -1321,7 +1615,7 @@ class Market:
     def _hidden_depth(self, stock: Stock, side: str) -> int:
         """1000 档之外的瞬时隐式深度（较小）；主要流动性在显式挂单簿。"""
         px = max(stock.price, 0.01)
-        day_shares = stock.daily_turnover / px
+        day_shares = self._depth_turnover(stock) / px
         stretch = self._valuation_stretch(stock)
         rich = max(0.0, stretch)
         cheap = max(0.0, -stretch)
@@ -1687,6 +1981,10 @@ class Market:
             price = min(price, round_tick(touch_ask - tick))
         if side == "ask" and touch_bid is not None:
             price = max(price, round_tick(touch_bid + tick))
+        if side == "ask":
+            floor = self._lift_floor.get(stock.code)
+            if floor:
+                price = max(price, round_tick(floor + tick))
         price = self._clip_book_price(stock, price)
         if price <= 0:
             return
@@ -1967,8 +2265,7 @@ class Market:
                 self.cash = round(self.cash + (use_reserve - cost), 2)
             else:
                 self.cash = round(self.cash - (cost - use_reserve), 2)
-            pos.shares += shares
-            pos.cost = round(pos.cost + cost, 2)
+            self._credit_buy(pos, shares, cost)
             stock.retail_held = max(0, stock.retail_held - shares)
             stock.shield = clamp(stock.shield + 0.04, 0.0, 1.35)
         else:
@@ -1978,14 +2275,8 @@ class Market:
                     return
                 notional = round(shares * fill_px, 2)
                 fee = calc_fee(notional, order.side)
-            avg = pos.cost / pos.shares if pos.shares else fill_px
             proceeds = round(notional - fee, 2)
-            gain = round(proceeds - avg * shares, 2)
-            pos.realized = round(pos.realized + gain, 2)
-            pos.cost = round(pos.cost - avg * shares, 2)
-            pos.shares -= shares
-            if pos.shares == 0:
-                pos.cost = 0.0
+            self._credit_sell(pos, shares, proceeds, stock)
             self.cash = round(self.cash + proceeds, 2)
             stock.retail_held += shares
         order.shares -= shares
@@ -2109,6 +2400,7 @@ class Market:
         # 锚价必须贴近最新价，防止远挂单把整本盘口拽飞
         mid = self._clamp_to_cage(stock, round_tick(max(mid, 0.01)))
         tick = self._tick_size(mid)
+        stride = self._level_stride()
         touch_bid, touch_ask = self._touch_bid_ask(stock)
         # 低价股：向下档位受 0.01 地板限制，不能硬铺满 1000 档
         max_bid_levels = max(1, int((mid - 0.01) / tick))
@@ -2132,8 +2424,10 @@ class Market:
                     stock.book_bids.append({"price": anchor_px, "shares": chunk, "whale": 0})
                     bid_shares -= chunk
                 elif anchor_px > mid + tick and ask_shares >= chunk:
-                    stock.book_asks.append({"price": anchor_px, "shares": chunk, "whale": 0})
-                    ask_shares -= chunk
+                    floor = self._lift_floor.get(stock.code)
+                    if not floor or anchor_px + 1e-9 >= floor:
+                        stock.book_asks.append({"price": anchor_px, "shares": chunk, "whale": 0})
+                        ask_shares -= chunk
 
         bid_qty = self._distribute_ladder_qty(bid_shares, n_bid, size_noise=size_noise)
         ask_qty = self._distribute_ladder_qty(ask_shares, n_ask, size_noise=size_noise)
@@ -2171,7 +2465,7 @@ class Market:
                 gap += self.rng.randint(1, 2)
                 continue
             jitter = 0 if deep else (self.rng.choice((0, 0, 0, 1, -1)) if size_noise > 0 else 0)
-            px = round_tick(max(0.01, mid - (i + 1 + gap - min(0, fair_skew) + jitter) * tick))
+            px = round_tick(max(0.01, mid - (i + 1 + gap - min(0, fair_skew) + jitter) * stride * tick))
             if touch_ask is not None:
                 px = min(px, round_tick(touch_ask - tick))
             if qty >= LOT and px > 0:
@@ -2182,7 +2476,10 @@ class Market:
                 gap += self.rng.randint(1, 2)
                 continue
             jitter = 0 if deep else (self.rng.choice((0, 0, 0, 1, -1)) if size_noise > 0 else 0)
-            px = round_tick(max(0.01, mid + (i + 1 + gap + max(0, fair_skew) + jitter) * tick))
+            px = round_tick(max(0.01, mid + (i + 1 + gap + max(0, fair_skew) + jitter) * stride * tick))
+            floor = self._lift_floor.get(stock.code)
+            if floor:
+                px = max(px, round_tick(floor + tick))
             if touch_bid is not None:
                 px = max(px, round_tick(touch_bid + tick))
             if qty >= LOT and px > 0:
@@ -2209,7 +2506,7 @@ class Market:
         bid_m, ask_m = self._flow_mults(stock)
         depth = self._active_book_levels()
         # 挂单簿深度按多分钟成交额储备，保证能铺满目标档位
-        base = (stock.daily_turnover / MINUTES_PER_DAY) / mid
+        base = (self._depth_turnover(stock) / MINUTES_PER_DAY) / mid
         base *= self.rng.uniform(18.0, 28.0) * (1.0 + abs(stock.follow) * 0.35)
         min_book = depth * LOT
         stock.book_bids = []
@@ -2232,6 +2529,7 @@ class Market:
         self._top_up_book(stock)
 
     def _top_up_book(self, stock: Stock) -> None:
+        self._protect_lifted_asks(stock)
         mid = self._book_anchor_px(stock)
         free_float = max(0, int(stock.retail_held))
         locked = free_float < LOT
@@ -2244,7 +2542,7 @@ class Market:
         # 拉升后旧买盘整本落在笼子外，既不能成交也会占满档位，导致新卖单没有对手
         if not self._has_retail_bid_in_cage(stock):
             self._drop_retail_bids_outside_cage(stock)
-        base = (stock.daily_turnover / MINUTES_PER_DAY) / max(mid, 0.01)
+        base = (self._depth_turnover(stock) / MINUTES_PER_DAY) / max(mid, 0.01)
         base *= self.rng.uniform(1.2, 2.2) * (1.0 + abs(stock.follow) * 0.25)
         bid_n = len(stock.book_bids)
         ask_n = len(stock.book_asks)
@@ -2339,20 +2637,34 @@ class Market:
                 stock.follow *= 0.35
                 if abs(stock.follow) < 0.02:
                     stock.follow = 0.0
-            # 隔夜心理衰减，开盘跳空重新点燃恐惧/贪婪
-            stock.fear *= 0.45
-            stock.greed *= 0.45
-            stock.fomo *= 0.25
-            stock.panic *= 0.2
-            stock.disposition *= 0.5
+            # 5 分钟心理隔夜清掉；日线心理换日归零，再按跳空重新点燃
+            stock.fear *= 0.15
+            stock.greed *= 0.15
+            stock.fomo *= 0.1
+            stock.panic *= 0.1
+            stock.disposition *= 0.2
+            stock.day_fear = 0.0
+            stock.day_greed = 0.0
+            stock.day_fomo = 0.0
+            stock.day_panic = 0.0
+            stock.day_disposition = 0.0
             gap_ret = stock.price / max(stock.prev_close, 0.01) - 1.0
             if gap_ret > 0.02:
                 stock.greed = clamp(stock.greed + gap_ret * 4.0, 0.0, 1.0)
                 stock.fomo = clamp(stock.fomo + gap_ret * 3.0, 0.0, 1.0)
+                stock.day_greed = clamp(gap_ret * 4.0, 0.0, 1.0)
+                stock.day_fomo = clamp(gap_ret * 3.0, 0.0, 1.0)
             elif gap_ret < -0.02:
                 stock.fear = clamp(stock.fear - gap_ret * 4.0, 0.0, 1.0)
                 stock.panic = clamp(stock.panic - gap_ret * 2.5, 0.0, 1.0)
-            stock.psych_label = "观望"
+                stock.day_fear = clamp(-gap_ret * 4.0, 0.0, 1.0)
+                stock.day_panic = clamp(-gap_ret * 2.5, 0.0, 1.0)
+            stock.psych_label = self._psych_label(
+                stock.fear, stock.greed, stock.fomo, stock.panic, stock.disposition, stock.follow
+            )
+            stock.day_psych_label = self._psych_label(
+                stock.day_fear, stock.day_greed, stock.day_fomo, stock.day_panic, stock.day_disposition
+            )
             stock.day_open = stock.price
             stock.day_high = stock.price
             stock.day_low = stock.price
@@ -2403,6 +2715,7 @@ class Market:
     def _run_minute_inner(self, stock: Stock, minute: int) -> None:
         """散户订单流通过吃五档撮合推价；未成交部分转挂限价单。"""
         bar = self._ensure_bar(stock, minute)
+        self._protect_lifted_asks(stock)
         free_float = max(0, int(stock.retail_held))
         locked = free_float < LOT
 
@@ -2490,7 +2803,7 @@ class Market:
                 0.72,
             )
             buy_mkt = (int(buy_flow * aggress) // LOT) * LOT
-            buy_lmt = (int(buy_flow * (1.0 - aggress)) // LOT) * LOT
+            buy_lmt = (int(buy_flow * (1.0 - aggress) * self.liquidity) // LOT) * LOT
             # 主动买优先吃我方卖挂（不 skip_whale）；受笼子与档深限制
             buy_filled = 0
             buy_amt = 0.0
@@ -2502,7 +2815,7 @@ class Market:
             retail_max_ticks = float(
                 self.rng.randint(3, 7) + psych["chase_ticks"] + (2 if whale_ask >= LOT else 0)
             )
-            retail_max_ticks = self._extend_chase_to_whale_ask(stock, retail_max_ticks)
+            retail_max_ticks = self._extend_chase_to_whale_ask(stock, retail_max_ticks) * self._level_stride()
             if buy_mkt >= LOT and whale_ask >= LOT:
                 got, notional, last, legs = self._take_from_book(
                     stock,
@@ -2526,7 +2839,7 @@ class Market:
             self._post_passive_ladder(
                 stock,
                 self._mid_from_book(stock),
-                max(buy_lmt, int(base * 0.35)),
+                max(buy_lmt, (int(base * 0.35 * self.liquidity) // LOT) * LOT),
                 0,
                 size_noise=psych["size_noise"],
                 skip_prob=psych["skip_prob"],
@@ -2608,8 +2921,8 @@ class Market:
                 buy_flow /= liquidity
         buy_mkt = (int(buy_flow * aggress) // LOT) * LOT
         sell_mkt = (int(sell_flow * aggress) // LOT) * LOT
-        buy_lmt = (int(buy_flow * (1.0 - aggress)) // LOT) * LOT
-        sell_lmt = (int(sell_flow * (1.0 - aggress)) // LOT) * LOT
+        buy_lmt = (int(buy_flow * (1.0 - aggress) * self.liquidity) // LOT) * LOT
+        sell_lmt = (int(sell_flow * (1.0 - aggress) * self.liquidity) // LOT) * LOT
         # 卖出受流通持仓约束（散户已挂卖单占用可卖库存；我方挂卖另计）
         ask_posted = sum(max(0, int(x["shares"]) - int(x.get("whale", 0))) for x in stock.book_asks)
         sell_room = max(0, free_float - ask_posted)
@@ -2629,7 +2942,7 @@ class Market:
         retail_max_ticks = float(
             self.rng.randint(2, 5) + min(4, int(abs(follow) * 4)) + psych["chase_ticks"]
         )
-        retail_max_ticks = self._extend_chase_to_whale_ask(stock, retail_max_ticks)
+        retail_max_ticks = self._extend_chase_to_whale_ask(stock, retail_max_ticks) * self._level_stride()
 
         def absorb(side: str, qty: int) -> tuple[int, float]:
             nonlocal high, low
@@ -2637,6 +2950,9 @@ class Market:
                 return 0, 0.0
             # 每一笔按当时对手一档重算笼子
             lo, hi = self._order_cage(stock, side)
+            floor = self._lift_floor.get(stock.code)
+            if side == "buy" and floor:
+                lo = max(lo, floor)
             got, notional, last, legs = self._take_from_book(
                 stock,
                 side,
@@ -2654,6 +2970,8 @@ class Market:
                 tape_legs.append((side, px, q))
             if last > 0:
                 stock.price = last
+                if side == "sell":
+                    self._note_sell_print(stock, last)
             return got, notional
 
         # 随机先后手；恐慌时更常先卖，FOMO 时更常先买
@@ -2718,12 +3036,10 @@ class Market:
 
         traded = buy_filled + sell_filled
         amount = buy_amt + sell_amt
-        # 最新价由本分钟全部成交决定。主力已经打上去的成交额要算进去，
-        # 不能被随后少量散户成交单独平均回开盘价。
+        # 最新价用本分钟最后一笔成交。成交额/成交量会把买在卖一、卖在买一的来回单
+        # 收成高于起点的均价，盘口按这个价重铺后，历史行情会单边抬上去。
         if traded >= LOT and amount > 0:
-            total_v = bar.v + traded
-            total_amt = bar.amount + amount
-            close = round_tick(total_amt / total_v) if total_v > 0 else round_tick(amount / traded)
+            close = round_tick(stock.price)
             high = max(high, bar.o, close, bar.h)
             low = min(low, bar.o, close, bar.l)
             high, low = self._clamp_bar_wicks(stock, bar.o, close, high, low)
@@ -2844,6 +3160,7 @@ class Market:
                 "flat": len(quotes) - advance - decline,
                 "retailNet": round(retail_net, 2),
             },
+            "liquidity": self.liquidity,
             "quotes": quotes,
             "detail": self._detail(selected),
             "candles": candles,
@@ -2852,6 +3169,7 @@ class Market:
             "positions": self._position_rows(),
             "orders": self._order_rows(code),
             "trades": list(self.trades),
+            "cycles": list(self.cycles),
             "curve": [{"date": date, "equity": equity} for date, equity in self.equity_curve[-180:]]
             + [{"date": self.date_str, "equity": self.equity()}],
         }
@@ -2924,6 +3242,31 @@ class Market:
                 "fomo": round(stock.fomo, 3),
                 "panic": round(stock.panic, 3),
                 "disposition": round(stock.disposition, 3),
+                "mood": round(self._psych_mood(
+                    stock.fear, stock.greed, stock.fomo, stock.panic, stock.disposition
+                ), 3),
+                "m5": {
+                    "label": stock.psych_label,
+                    "fear": round(stock.fear, 3),
+                    "greed": round(stock.greed, 3),
+                    "fomo": round(stock.fomo, 3),
+                    "panic": round(stock.panic, 3),
+                    "disposition": round(stock.disposition, 3),
+                    "mood": round(self._psych_mood(
+                        stock.fear, stock.greed, stock.fomo, stock.panic, stock.disposition
+                    ), 3),
+                },
+                "day": {
+                    "label": stock.day_psych_label,
+                    "fear": round(stock.day_fear, 3),
+                    "greed": round(stock.day_greed, 3),
+                    "fomo": round(stock.day_fomo, 3),
+                    "panic": round(stock.day_panic, 3),
+                    "disposition": round(stock.day_disposition, 3),
+                    "mood": round(self._psych_mood(
+                        stock.day_fear, stock.day_greed, stock.day_fomo, stock.day_panic, stock.day_disposition
+                    ), 3),
+                },
             },
             "activeRetail": stock.active_retail,
             "retailBuyAmt": round(stock.retail_buy_amt, 2),
@@ -2973,8 +3316,10 @@ class Market:
                 continue
             stock = self.by_code[code]
             value = pos.shares * stock.price
-            pnl = value - pos.cost
+            # 持仓收益 = 剩余仓位浮动盈亏 + 本次建仓以来减仓已实现
+            pnl = value - pos.cost + pos.cycle_realized
             avg = pos.cost / pos.shares
+            basis = pos.cycle_cost if pos.cycle_cost > 0 else pos.cost
             rows.append(
                 {
                     "code": code,
@@ -2985,7 +3330,7 @@ class Market:
                     "price": stock.price,
                     "value": round(value, 2),
                     "pnl": round(pnl, 2),
-                    "pnlPct": round(pnl / pos.cost * 100, 2) if pos.cost else 0.0,
+                    "pnlPct": round(pnl / basis * 100, 2) if basis else 0.0,
                 }
             )
         rows.sort(key=lambda row: row["value"], reverse=True)
@@ -3162,14 +3507,9 @@ def run_self_check() -> None:
             market._run_minute(sample, market.minute_index)
             continue
         pos = market.positions[sample.code]
-        avg = pos.cost / pos.shares
         fee = calc_fee(notional, "sell")
         proceeds = round(notional - fee, 2)
-        pos.realized = round(pos.realized + proceeds - avg * got, 2)
-        pos.cost = round(pos.cost - avg * got, 2)
-        pos.shares -= got
-        if pos.shares == 0:
-            pos.cost = 0.0
+        market._credit_sell(pos, got, proceeds)
         market.cash = round(market.cash + proceeds, 2)
         sample.retail_held += got
         if last > 0:
@@ -3340,6 +3680,30 @@ def run_self_check() -> None:
     lifted = sample.price
     market._run_minute(sample, market.minute_index)
     assert sample.price > lifted * 0.97, (lifted, sample.price)
+    # 现价下方的旧卖单不能被买单吃掉，否则K线向下插针
+    sample.price = 20.0
+    sample.fair = 20.0
+    sample.prev_close = 20.0
+    sample.day_open = 20.0
+    needle_bar = market._ensure_bar(sample, market.minute_index)
+    needle_bar.o = needle_bar.h = needle_bar.l = needle_bar.c = 20.0
+    sample.book_asks = [
+        {"price": 19.20, "shares": 2_000, "whale": 0},
+        {"price": 19.50, "shares": 2_000, "whale": 0},
+        {"price": 20.02, "shares": 400, "whale": 0},
+        {"price": 20.04, "shares": 400, "whale": 0},
+    ]
+    sample.book_bids = [{"price": 19.98, "shares": 5_000, "whale": 0}]
+    for oid in list(market.whale_orders):
+        market.cancel_order(oid)
+    needle = market.order(sample.code, "buy", lots=10, order_type="limit", price=20.10)
+    assert needle["ok"], needle
+    assert sample.price + 1e-9 >= 20.0, sample.price
+    assert needle_bar.l + 1e-9 >= 20.0, (needle_bar.l, sample.price, needle)
+    assert not any(
+        float(level["price"]) + 1e-9 < sample.price and int(level.get("whale", 0)) == 0
+        for level in sample.book_asks
+    ), sample.book_asks[:3]
     # 市价是最优五档即时成交剩余撤销：400 手只吃当时最优 5 档，第六档不动，剩余撤销
     sample.price = 20.0
     sample.fair = 20.0

@@ -114,20 +114,29 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, data)
 
     def _control(self, payload: dict) -> None:
-        if "speed" not in payload:
-            self._send(400, {"ok": False, "error": "缺少速度"})
+        if "speed" not in payload and "liquidity" not in payload:
+            self._send(400, {"ok": False, "error": "缺少速度或流动性"})
             return
-        try:
-            speed = int(payload["speed"])
-        except (TypeError, ValueError):
-            self._send(400, {"ok": False, "error": "速度无效"})
-            return
-        if speed not in (0, 1, 4, 16, 60):
-            self._send(400, {"ok": False, "error": "速度只能是 0、1、4、16、60"})
-            return
-        with runner_lock:
-            runner_state["speed"] = speed
-        self._send(200, {"ok": True, "speed": speed})
+        result: dict = {"ok": True}
+        if "speed" in payload:
+            try:
+                speed = int(payload["speed"])
+            except (TypeError, ValueError):
+                self._send(400, {"ok": False, "error": "速度无效"})
+                return
+            if speed not in (0, 1, 4, 16, 60):
+                self._send(400, {"ok": False, "error": "速度只能是 0、1、4、16、60"})
+                return
+            with runner_lock:
+                runner_state["speed"] = speed
+            result["speed"] = speed
+        if "liquidity" in payload:
+            adjusted = market.set_liquidity(payload["liquidity"])
+            if not adjusted.get("ok"):
+                self._send(400, adjusted)
+                return
+            result.update(adjusted)
+        self._send(200, result)
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length") or "0")

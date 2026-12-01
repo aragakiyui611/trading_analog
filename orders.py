@@ -54,6 +54,8 @@ class OrderSystem:
             return {"ok": False, "error": "申报价格无效"}
         if lots is None and amount is None:
             return {"ok": False, "error": "请输入手数或金额"}
+        if side == "buy":
+            self.market._discard_retail_asks_below(stock, stock.price)
 
         _px, outside, _lo, _hi = self._child_price(stock, side, limit_px)
         if not outside:
@@ -75,6 +77,8 @@ class OrderSystem:
             return {"ok": False, "error": "至少挂 1 手"}
         if budget is not None and budget <= 0:
             return {"ok": False, "error": "金额需要大于 0"}
+        if side == "buy":
+            self.market._discard_retail_asks_below(stock, stock.price)
 
         child_px, still_outside, _lo, _hi = self._child_price(stock, side, limit_px)
         if target is not None:

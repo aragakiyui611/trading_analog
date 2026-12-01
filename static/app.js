@@ -50,6 +50,9 @@ const els = {
   ohlc: document.getElementById("ohlc"),
   positions: document.getElementById("positions"),
   trades: document.getElementById("trades"),
+  cycles: document.getElementById("cycles"),
+  ledgerToggle: document.getElementById("ledger-toggle"),
+  ledgerPanel: document.getElementById("ledger-panel"),
   tape: document.getElementById("tape"),
   estimate: document.getElementById("estimate"),
   canBuy: document.getElementById("can-buy"),
@@ -63,7 +66,8 @@ const els = {
   buy: document.getElementById("buy"),
   sell: document.getElementById("sell"),
   follow: document.getElementById("follow"),
-  gauge: document.getElementById("gauge"),
+  gaugeM5: document.getElementById("gauge-m5"),
+  gaugeDay: document.getElementById("gauge-day"),
   active: document.getElementById("r-active"),
   net: document.getElementById("r-net"),
   buyN: document.getElementById("r-buy-n"),
@@ -71,8 +75,10 @@ const els = {
   followStrength: document.getElementById("r-follow"),
   ownership: document.getElementById("r-own"),
   retailSub: document.getElementById("retail-sub"),
-  psychLabel: document.getElementById("r-psych"),
-  psychBars: document.getElementById("psych-bars"),
+  psychM5: document.getElementById("r-psych-m5"),
+  psychDay: document.getElementById("r-psych-day"),
+  psychBarsM5: document.getElementById("psych-bars-m5"),
+  psychBarsDay: document.getElementById("psych-bars-day"),
   depthAsks: document.getElementById("depth-asks"),
   depthBids: document.getElementById("depth-bids"),
   depthSpread: document.getElementById("depth-spread"),
@@ -98,6 +104,45 @@ function esc(value) {
     '"': "&quot;",
     "'": "&#39;",
   }[ch]));
+}
+
+const psychTips = {
+  "恐慌砸盘": "回撤加速，市价抛售、撤买单",
+  "追涨FOMO": "靠近高点追买，挂单贴市",
+  "贪婪惜售": "涨势中偏买、卖盘变薄",
+  "恐惧避险": "偏卖、挂单远离、买盘变薄",
+  "落袋为安": "逢高兑现",
+  "套牢抄底": "下跌中抄底挂买",
+  "跟风羊群": "跟随主力大单追买",
+  "跟风出逃": "跟随主力大单抛售",
+  "观望": "这级情绪平稳",
+};
+
+function psychTip(label) {
+  const base = String(label || "观望").replace(/^(轻度|中度|强烈)/, "");
+  return psychTips[base] || "这级情绪平稳";
+}
+
+function paintPsych(labelEl, gaugeEl, barsEl, psych) {
+  const state = psych || {};
+  if (labelEl) labelEl.textContent = state.label || "观望";
+  if (gaugeEl) {
+    const mood = Math.max(-1, Math.min(1, Number(state.mood) || 0));
+    gaugeEl.style.left = `${((mood + 1) * 50).toFixed(1)}%`;
+  }
+  if (!barsEl) return;
+  ["fear", "greed", "fomo", "panic"].forEach((key) => {
+    const bar = barsEl.querySelector(`[data-k="${key}"]`);
+    if (!bar) return;
+    const val = Math.max(0, Math.min(1, Number(state[key]) || 0));
+    bar.style.setProperty("--w", `${(val * 100).toFixed(0)}%`);
+  });
+}
+
+function shortTime(value) {
+  const text = String(value || "");
+  if (text.length > 8) return `${text.slice(5, 10)} ${text.slice(-5)}`;
+  return text;
 }
 
 function tone(value) {
@@ -247,6 +292,9 @@ function render(data) {
   document.querySelectorAll("[data-speed]").forEach((button) => {
     button.classList.toggle("on", Number(button.dataset.speed) === data.speed);
   });
+  document.querySelectorAll("[data-liq]").forEach((button) => {
+    button.classList.toggle("on", Math.abs(Number(button.dataset.liq) - Number(data.liquidity ?? 1)) < 1e-6);
+  });
 
   const detail = data.detail;
   els.name.textContent = detail.name;
@@ -281,30 +329,12 @@ function render(data) {
   els.followStrength.className = `num ${tone(follow)}`;
   els.ownership.textContent = `${(detail.ownershipPct || 0).toFixed(2)}%`;
   const psych = detail.psych || {};
-  const psychLabel = psych.label || "观望";
-  els.psychLabel.textContent = psychLabel;
-  const psychTips = {
-    "恐慌砸盘": "回撤加速，市价抛售、撤买单",
-    "追涨FOMO": "靠近高点追买，挂单贴市",
-    "贪婪惜售": "涨势中偏买、卖盘变薄",
-    "恐惧避险": "偏卖、挂单远离、买盘变薄",
-    "落袋为安": "处置效应：逢高兑现",
-    "套牢抄底": "套牢惜售，下跌中抄底挂买",
-    "跟风羊群": "跟随主力大单追买",
-    "跟风出逃": "跟随主力大单抛售",
-    "观望": "情绪平稳，按量能节奏成交",
-  };
-  els.retailSub.textContent = psychTips[psychLabel] || "心理驱动买卖与挂单形态";
-  if (els.psychBars) {
-    ["fear", "greed", "fomo", "panic"].forEach((key) => {
-      const bar = els.psychBars.querySelector(`[data-k="${key}"]`);
-      if (!bar) return;
-      const val = Math.max(0, Math.min(1, Number(psych[key]) || 0));
-      bar.style.setProperty("--w", `${(val * 100).toFixed(0)}%`);
-    });
-  }
-  const gauge = Math.max(0, Math.min(100, (detail.sentiment + 1) * 50));
-  els.gauge.style.left = `${gauge}%`;
+  paintPsych(els.psychM5, els.gaugeM5, els.psychBarsM5, psych.m5 || psych);
+  paintPsych(els.psychDay, els.gaugeDay, els.psychBarsDay, psych.day || {});
+  const m5Name = (psych.m5 || psych).label || "观望";
+  const dayName = (psych.day || {}).label || "观望";
+  els.retailSub.textContent = `5分钟${m5Name}，日线${dayName}`;
+  els.retailSub.title = `${psychTip(m5Name)}；日线：${psychTip(dayName)}`;
 
   renderBook(detail);
 
@@ -339,7 +369,7 @@ function render(data) {
 
   setHtml(els.trades, data.trades.length ? data.trades.map((row) => `
     <tr data-code="${row.code}">
-      <td>${esc(row.time.length > 8 ? `${row.time.slice(5, 10)} ${row.time.slice(-5)}` : row.time)}</td>
+      <td>${esc(shortTime(row.time))}</td>
       <td>${esc(row.name)}</td>
       <td class="${row.side === "buy" ? "up" : "down"}">${row.side === "buy" ? "买入" : "卖出"}</td>
       <td class="num">${fmtPrice(row.price)}</td>
@@ -347,6 +377,19 @@ function render(data) {
       <td class="num ${tone(row.impact)}">${row.impact > 0 ? "+" : ""}${row.impact.toFixed(2)}%</td>
     </tr>
   `).join("") : `<tr><td class="empty" colspan="6">暂无成交</td></tr>`);
+
+  const cycles = data.cycles || [];
+  setHtml(els.cycles, cycles.length ? cycles.map((row) => `
+    <tr data-code="${row.code}">
+      <td>${esc(shortTime(row.openTime))}</td>
+      <td>${esc(shortTime(row.closeTime))}</td>
+      <td>${esc(row.name)}</td>
+      <td class="num">${fmtCount(row.lots)}</td>
+      <td class="num">${fmtMoney(row.cost)}</td>
+      <td class="num ${tone(row.pnl)}">${fmtMoney(row.pnl)}</td>
+      <td class="num ${tone(row.pnlPct)}">${fmtPct(row.pnlPct)}</td>
+    </tr>
+  `).join("") : `<tr><td class="empty" colspan="7">清仓后显示这一轮获利</td></tr>`);
 
   els.follow.hidden = chart.follow;
   updateEstimate();
@@ -964,6 +1007,21 @@ async function setSpeed(speed) {
   await poll();
 }
 
+async function setLiquidity(level) {
+  try {
+    const response = await fetch("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ liquidity: level }),
+    });
+    const result = await response.json();
+    toast(result.ok ? result.message : result.error, result.ok ? "ok" : "bad");
+    await poll();
+  } catch (error) {
+    toast("流动性调节失败", "bad");
+  }
+}
+
 function selectSymbol(code) {
   state.symbol = code;
   sessionStorage.setItem("symbol", code);
@@ -1016,6 +1074,10 @@ function bind() {
     const button = event.target.closest("[data-speed]");
     if (button) setSpeed(Number(button.dataset.speed));
   });
+  document.getElementById("liquidity").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-liq]");
+    if (button) setLiquidity(Number(button.dataset.liq));
+  });
   document.getElementById("tf").addEventListener("click", (event) => {
     const button = event.target.closest("[data-tf]");
     if (!button) return;
@@ -1035,6 +1097,22 @@ function bind() {
   document.getElementById("trades").addEventListener("click", (event) => {
     const row = event.target.closest("tr[data-code]");
     if (row) selectSymbol(row.dataset.code);
+  });
+  document.getElementById("cycles").addEventListener("click", (event) => {
+    const row = event.target.closest("tr[data-code]");
+    if (row) selectSymbol(row.dataset.code);
+  });
+  els.ledgerToggle.addEventListener("click", () => {
+    const open = els.ledgerPanel.hidden;
+    els.ledgerPanel.hidden = !open;
+    els.ledgerToggle.classList.toggle("on", open);
+    els.ledgerToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("click", (event) => {
+    if (event.target.closest(".ledger")) return;
+    els.ledgerPanel.hidden = true;
+    els.ledgerToggle.classList.remove("on");
+    els.ledgerToggle.setAttribute("aria-expanded", "false");
   });
   document.getElementById("reset").addEventListener("click", async () => {
     if (!window.confirm("清空持仓和成交，资金恢复为 1000 亿？行情不会重置。")) return;

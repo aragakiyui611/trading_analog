@@ -33,6 +33,37 @@
         <div><span>今日盈亏</span><b id="h-today" class="num">--</b></div>
         <div><span>可用资金</span><b id="h-cash" class="num">--</b></div>
       </div>
+      <div class="ledger">
+        <button type="button" id="ledger-toggle" class="ledger-btn" aria-expanded="false">记录</button>
+        <div class="ledger-panel" id="ledger-panel" hidden>
+          <section>
+            <h3>成交记录</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th><th>股票</th><th>方向</th><th>价格</th><th>金额</th><th>冲击</th>
+                  </tr>
+                </thead>
+                <tbody id="trades"></tbody>
+              </table>
+            </div>
+          </section>
+          <section>
+            <h3>建仓获利</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>建仓</th><th>清仓</th><th>股票</th><th>手数</th><th>成本</th><th>获利</th><th>收益率</th>
+                  </tr>
+                </thead>
+                <tbody id="cycles"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
     </header>
 
     <main class="stage">
@@ -118,6 +149,17 @@
             <button type="button" data-mode="lots">按手数</button>
           </div>
         </div>
+        <div class="liq-row">
+          <span>流动性</span>
+          <div class="modes" id="liquidity">
+            <button type="button" data-liq="0.25">稀薄</button>
+            <button type="button" data-liq="0.5">偏少</button>
+            <button type="button" data-liq="1" class="on">标准</button>
+            <button type="button" data-liq="2">充裕</button>
+            <button type="button" data-liq="4">极厚</button>
+          </div>
+        </div>
+        <p class="liq-hint">越稀薄，同样的成交把价格推得越远</p>
         <label id="qty-label" for="qty">金额（元）</label>
         <input id="qty" inputmode="decimal" autocomplete="off" value="100000000" />
         <div class="chips" id="chips"></div>
@@ -152,7 +194,7 @@
             <table>
               <thead>
                 <tr>
-                  <th>股票</th><th>持仓</th><th>成本</th><th>现价</th><th>盈亏</th>
+                  <th>股票</th><th>持仓</th><th>成本</th><th>现价</th><th title="剩余仓位浮动盈亏，加上本次建仓以来减仓已实现">持仓收益</th>
                 </tr>
               </thead>
               <tbody id="positions"></tbody>
@@ -174,38 +216,45 @@
         </div>
       </div>
 
-      <details class="book history">
-        <summary>成交历史</summary>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>时间</th><th>股票</th><th>方向</th><th>价格</th><th>金额</th><th>冲击</th>
-              </tr>
-            </thead>
-            <tbody id="trades"></tbody>
-          </table>
-        </div>
-      </details>
       <button type="button" id="reset" class="reset">重置账户</button>
     </aside>
 
     <section class="retail">
       <div class="ticket-head">
         <h2>散户心理</h2>
-        <p id="retail-sub">恐惧 / 贪婪 / FOMO / 恐慌 / 处置效应</p>
+        <p id="retail-sub">5 分钟看短线冲动，日线看今天的倾向</p>
       </div>
-      <div class="psych-label"><span id="r-psych">观望</span></div>
-      <div class="sentiment">
-        <span>偏空</span>
-        <div class="gauge"><i id="gauge"></i></div>
-        <span>偏多</span>
-      </div>
-      <div class="psych-bars" id="psych-bars">
-        <div><span>恐惧</span><i data-k="fear"></i></div>
-        <div><span>贪婪</span><i data-k="greed"></i></div>
-        <div><span>FOMO</span><i data-k="fomo"></i></div>
-        <div><span>恐慌</span><i data-k="panic"></i></div>
+      <div class="psych-levels">
+        <div class="psych-level">
+          <span class="psych-tf">5分钟</span>
+          <div class="psych-label"><span id="r-psych-m5">观望</span></div>
+          <div class="sentiment">
+            <span>偏空</span>
+            <div class="gauge"><i id="gauge-m5"></i></div>
+            <span>偏多</span>
+          </div>
+          <div class="psych-bars" id="psych-bars-m5">
+            <div><span>恐惧</span><i data-k="fear"></i></div>
+            <div><span>贪婪</span><i data-k="greed"></i></div>
+            <div><span>FOMO</span><i data-k="fomo"></i></div>
+            <div><span>恐慌</span><i data-k="panic"></i></div>
+          </div>
+        </div>
+        <div class="psych-level">
+          <span class="psych-tf">日线</span>
+          <div class="psych-label"><span id="r-psych-day">观望</span></div>
+          <div class="sentiment">
+            <span>偏空</span>
+            <div class="gauge"><i id="gauge-day"></i></div>
+            <span>偏多</span>
+          </div>
+          <div class="psych-bars" id="psych-bars-day">
+            <div><span>恐惧</span><i data-k="fear"></i></div>
+            <div><span>贪婪</span><i data-k="greed"></i></div>
+            <div><span>FOMO</span><i data-k="fomo"></i></div>
+            <div><span>恐慌</span><i data-k="panic"></i></div>
+          </div>
+        </div>
       </div>
       <div class="retail-grid">
         <div><span>活跃账户</span><b id="r-active" class="num">--</b></div>
